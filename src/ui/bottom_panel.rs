@@ -549,7 +549,10 @@ impl BottomFooterView {
                 );
 
                 // Middle zone: optional Apple Silicon IOReport live SoC Watts + battery stats!
-                if let Some(soc) = snap.and_then(|s| s.soc).filter(|s| s.total_watts >= 0.01) {
+                if let Some(soc) = snap
+                    .and_then(|s| s.soc)
+                    .filter(|s| s.total_watts.is_finite() && s.total_watts >= 0.01)
+                {
                     let soc_val = format!("{:.1} W", soc.total_watts);
                     self.draw_row(ctx, x1, mid_w, cy + ch - 23.0, "SoC power:", &soc_val, ValTint::Blue, true, dark);
                 }

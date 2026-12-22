@@ -123,7 +123,7 @@ impl MenuBarMeter {
         };
         let cpu_total = (snap.cpu.user_pct + snap.cpu.system_pct).clamp(0.0, 100.0);
         let title = if let Some(soc) = snap.soc {
-            if soc.total_watts >= 0.05 {
+            if soc.total_watts.is_finite() && soc.total_watts >= 0.05 {
                 format!("{cpu_total:4.1}% · {:.1}W", soc.total_watts)
             } else {
                 format!("CPU {cpu_total:4.1}%")

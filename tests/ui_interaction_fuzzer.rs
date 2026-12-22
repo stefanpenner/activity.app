@@ -12,7 +12,7 @@ use std::process::Command;
 fn appkit_ui_interaction_fuzzer_zero_freezes_or_panics() {
     let bin = env!("CARGO_BIN_EXE_activity-rs");
     let out = Command::new(bin)
-        .args(["--fuzz-ui", "600"])
+        .args(["--fuzz-ui", "1000"])
         .output()
         .expect("failed to launch activity-rs --fuzz-ui");
 

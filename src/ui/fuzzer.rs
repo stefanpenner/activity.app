@@ -25,7 +25,7 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel, AnyThread, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem,
+    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSPopUpButton,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{MainThreadMarker, NSMutableIndexSet, NSString};
@@ -334,7 +334,23 @@ fn make_synthetic_snapshot(
             in_use_memory_bytes: 512 * 1024 * 1024,
             alloc_memory_bytes: 1024 * 1024 * 1024,
         },
-        soc: None,
+        soc: if with_cycles_and_nans {
+            Some(AppleSiliconStats {
+                cpu_watts: f64::NAN,
+                gpu_watts: f64::INFINITY,
+                ane_watts: -1.0,
+                dram_watts: 0.0,
+                total_watts: f64::INFINITY,
+            })
+        } else {
+            Some(AppleSiliconStats {
+                cpu_watts: 3.4,
+                gpu_watts: 1.1,
+                ane_watts: 0.2,
+                dram_watts: 0.6,
+                total_watts: 5.3,
+            })
+        },
         processes: ProcessObservation::Fresh(Arc::new(ProcessSnapshot {
             rows: Arc::from(processes),
             total_threads: (count * 5) as u64,
@@ -1008,16 +1024,131 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
         b.set_net_show_data(false);
         b.set_net_show_data(true);
     }
-    for &(rw, rh) in &[(420.0, 300.0), (780.0, 420.0), (1440.0, 900.0), (1040.0, 660.0)] {
+    // 1I. Exhaustive Button, Toolbar, Popup, Inspector, Smooth 120Hz, Menu Bar Meter & Live-Scroll Matrix
+    wd.tick("phase1: exhaustive buttons, smooth 120Hz, menubar, live-scroll, popups");
+    ctrl.fuzz_apply_snapshot(mtm, make_synthetic_snapshot(&mut rng, 80, 11, false));
+    // Exercise empty-selection guards on destructive/modal actions (must cleanly no-op, never crash/modal!)
+    if let Some(t) = ctrl.fuzz_table() {
+        unsafe { t.outline.deselectAll(None) };
+    }
+    unsafe {
+        let _: () = msg_send![ctrl_obj, toolbarStop: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, menuSendSignal: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, contextQuit: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, contextSendSignal: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, toolbarActions: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, focusSearch: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, tableDoubleClick: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, menuShowMainWindow: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, menuClearCpuHistory: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, windowDidChangeOcclusionState: std::ptr::null::<AnyObject>()];
+        let dock_menu: Option<Retained<NSMenu>> =
+            msg_send![ctrl_obj, applicationDockMenu: &*app];
+        assert!(dock_menu.is_some(), "applicationDockMenu: must return a valid NSMenu");
+    }
+    // Exercise real NSPopUpButton actions (Disk IO/DATA & Network PACKETS/DATA)
+    {
+        let pop = NSPopUpButton::initWithFrame_pullsDown(
+            mtm.alloc(),
+            CGRect::new(CGPoint::ZERO, CGSize::new(60.0, 20.0)),
+            false,
+        );
+        pop.addItemWithTitle(&NSString::from_str("A"));
+        pop.addItemWithTitle(&NSString::from_str("B"));
+        for idx in [0isize, 1, 0] {
+            pop.selectItemAtIndex(idx);
+            unsafe {
+                let _: () = msg_send![ctrl_obj, diskGraphPopupChanged: &*pop];
+                let _: () = msg_send![ctrl_obj, netGraphPopupChanged: &*pop];
+            }
+        }
+    }
+    // Exercise Inspector + EVERY non-modal inspector button + context copy actions
+    ctrl.fuzz_open_inspector_first_row(mtm);
+    ctrl.fuzz_exercise_inspector_buttons(mtm);
+    if let Some(t) = ctrl.fuzz_table() {
+        if t.outline.numberOfRows() > 0 {
+            let set = NSMutableIndexSet::indexSetWithIndex(0);
+            t.outline.selectRowIndexes_byExtendingSelection(&set, false);
+            unsafe {
+                let _: () = msg_send![ctrl_obj, toolbarInspect: std::ptr::null::<AnyObject>()];
+                let _: () = msg_send![ctrl_obj, contextInspect: std::ptr::null::<AnyObject>()];
+                let _: () = msg_send![ctrl_obj, contextCopyPid: std::ptr::null::<AnyObject>()];
+                let _: () = msg_send![ctrl_obj, contextCopyPath: std::ptr::null::<AnyObject>()];
+            }
+        }
+    }
+    ctrl.fuzz_close_aux_windows();
+
+    // Exercise Smooth 120Hz Graphs toggle + displayLinkTick across all 5 tabs
+    unsafe {
+        let _: () = msg_send![ctrl_obj, menuToggleSmoothGraphs: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, displayLinkTick: std::ptr::null::<AnyObject>()];
+    }
+    for tab_idx in 0..5 {
+        if let Some(seg) = ctrl.fuzz_tab_control() {
+            seg.setSelectedSegment(tab_idx);
+            unsafe {
+                let _: () = msg_send![ctrl_obj, tabChanged: &*seg];
+                let _: () = msg_send![ctrl_obj, displayLinkTick: std::ptr::null::<AnyObject>()];
+            }
+            force_render_window(&ctrl, 1040.0, 660.0);
+        }
+    }
+    unsafe {
+        let _: () = msg_send![ctrl_obj, menuToggleSmoothGraphs: std::ptr::null::<AnyObject>()];
+    }
+    assert!(
+        !ctrl.fuzz_has_display_link(),
+        "toggling Smooth 120Hz Graphs OFF must invalidate and clear CADisplayLink"
+    );
+
+    // Exercise Menu Bar Meter toggle + adversarial NaN/Inf SoC Watts + Dock reopen lifecycle!
+    let term_when_off: bool =
+        unsafe { msg_send![ctrl_obj, applicationShouldTerminateAfterLastWindowClosed: &*app] };
+    assert!(term_when_off, "should terminate on close when Menu Bar Meter is OFF");
+    unsafe {
+        let _: () = msg_send![ctrl_obj, menuToggleMenuBarMeter: std::ptr::null::<AnyObject>()];
+    }
+    let term_when_on: bool =
+        unsafe { msg_send![ctrl_obj, applicationShouldTerminateAfterLastWindowClosed: &*app] };
+    assert!(!term_when_on, "must stay alive on close when Menu Bar Meter is ON");
+    ctrl.fuzz_apply_snapshot(mtm, make_synthetic_snapshot(&mut rng, 40, 12, false));
+    ctrl.fuzz_apply_snapshot(mtm, make_synthetic_snapshot(&mut rng, 40, 13, true));
+    let reopened: bool =
+        unsafe { msg_send![ctrl_obj, applicationShouldHandleReopen: &*app, hasVisibleWindows: false] };
+    assert!(reopened);
+    unsafe {
+        let _: () = msg_send![ctrl_obj, menuToggleMenuBarMeter: std::ptr::null::<AnyObject>()];
+    }
+    let term_restored: bool =
+        unsafe { msg_send![ctrl_obj, applicationShouldTerminateAfterLastWindowClosed: &*app] };
+    assert!(term_restored, "should terminate on close again after Menu Bar Meter disabled");
+
+    // Exercise 120 Hz Live-Scroll deferral + DidEnd flush
+    unsafe {
+        let _: () = msg_send![ctrl_obj, scrollWillStartLiveScroll: std::ptr::null::<AnyObject>()];
+    }
+    ctrl.fuzz_apply_snapshot(mtm, make_synthetic_snapshot(&mut rng, 64, 14, false));
+    unsafe {
+        let _: () = msg_send![ctrl_obj, scrollDidEndLiveScroll: std::ptr::null::<AnyObject>()];
+    }
+    assert!(
+        !ctrl.fuzz_has_deferred_scroll_snap(),
+        "scrollDidEndLiveScroll: must flush any deferred snapshot"
+    );
+
+    // Extreme tiny resize (verifies zero div-by-zero / negative CGSize in drawRect!)
+    for &(rw, rh) in &[(10.0, 10.0), (420.0, 300.0), (780.0, 420.0), (1440.0, 900.0), (1040.0, 660.0)] {
         force_render_window(&ctrl, rw, rh);
     }
     ctrl.fuzz_verify_invariants("end of phase 1");
 
     // -----------------------------------------------------------------------
-    // PHASE 2: SEEDED RANDOMIZED INTERACTION FUZZER
+    // PHASE 2: SEEDED RANDOMIZED INTERACTION FUZZER (ALL 26 UI ACTION CLASSES)
     // -----------------------------------------------------------------------
     for step in 0..random_iters {
-        let action = rng.range(18);
+        let action = rng.range(26);
         wd.tick(format!("phase2 step={step}/{random_iters} action={action}"));
 
         autoreleasepool(|_| match action {
@@ -1226,7 +1357,7 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
                     }
                 }
             }
-            _ => {
+            17 => {
                 // Reset columns or update frequency
                 if rng.range(2) == 0 {
                     unsafe {
@@ -1246,6 +1377,169 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
                     mi.setTag(ivs[rng.range(ivs.len())]);
                     unsafe {
                         let _: () = msg_send![ctrl_obj, menuUpdateInterval: &*mi];
+                    }
+                }
+            }
+            18 => {
+                // ProMotion Smooth 120Hz Graphs toggle + displayLinkTick
+                unsafe {
+                    if rng.range(2) == 0 {
+                        let _: () = msg_send![
+                            ctrl_obj,
+                            menuToggleSmoothGraphs: std::ptr::null::<AnyObject>()
+                        ];
+                    }
+                    let _: () =
+                        msg_send![ctrl_obj, displayLinkTick: std::ptr::null::<AnyObject>()];
+                }
+            }
+            19 => {
+                // Menu Bar Meter toggle + close/reopen lifecycle check
+                unsafe {
+                    let _: () =
+                        msg_send![ctrl_obj, menuToggleMenuBarMeter: std::ptr::null::<AnyObject>()];
+                    let _: bool = msg_send![
+                        ctrl_obj,
+                        applicationShouldTerminateAfterLastWindowClosed: &*app
+                    ];
+                }
+            }
+            20 => {
+                // Live-scroll deferral cycle
+                unsafe {
+                    let _: () = msg_send![
+                        ctrl_obj,
+                        scrollWillStartLiveScroll: std::ptr::null::<AnyObject>()
+                    ];
+                    let _: () = msg_send![
+                        ctrl_obj,
+                        scrollDidEndLiveScroll: std::ptr::null::<AnyObject>()
+                    ];
+                }
+            }
+            21 => {
+                // Toolbar buttons: Search focus, Inspect, Actions, Double-Click
+                unsafe {
+                    match rng.range(4) {
+                        0 => {
+                            let _: () =
+                                msg_send![ctrl_obj, focusSearch: std::ptr::null::<AnyObject>()];
+                        }
+                        1 => {
+                            let _: () =
+                                msg_send![ctrl_obj, toolbarInspect: std::ptr::null::<AnyObject>()];
+                        }
+                        2 => {
+                            let _: () =
+                                msg_send![ctrl_obj, toolbarActions: std::ptr::null::<AnyObject>()];
+                        }
+                        _ => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                tableDoubleClick: std::ptr::null::<AnyObject>()
+                            ];
+                        }
+                    }
+                }
+            }
+            22 => {
+                // Inspector internal buttons (filter FDs, refresh FDs, copy FDs, inspect parent)
+                ctrl.fuzz_exercise_inspector_buttons(mtm);
+            }
+            23 => {
+                // Floating monitors + Dock icon modes
+                unsafe {
+                    match rng.range(5) {
+                        0 => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                menuShowCpuUsage: std::ptr::null::<AnyObject>()
+                            ];
+                        }
+                        1 => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                menuShowCpuHistory: std::ptr::null::<AnyObject>()
+                            ];
+                        }
+                        2 => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                menuShowGpuHistory: std::ptr::null::<AnyObject>()
+                            ];
+                        }
+                        3 => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                menuToggleKeepCpuOnTop: std::ptr::null::<AnyObject>()
+                            ];
+                        }
+                        _ => {
+                            let mi = NSMenuItem::initWithTitle_action_keyEquivalent(
+                                mtm.alloc(),
+                                &NSString::from_str("Dock"),
+                                Some(sel!(menuDockIconMode:)),
+                                &NSString::from_str(""),
+                            );
+                            mi.setTag(rng.range(5) as isize);
+                            let _: () = msg_send![ctrl_obj, menuDockIconMode: &*mi];
+                        }
+                    }
+                }
+            }
+            24 => {
+                // Footer popups + Clear CPU history + Dock menu
+                let pop = NSPopUpButton::initWithFrame_pullsDown(
+                    mtm.alloc(),
+                    CGRect::new(CGPoint::ZERO, CGSize::new(60.0, 20.0)),
+                    false,
+                );
+                pop.addItemWithTitle(&NSString::from_str("A"));
+                pop.addItemWithTitle(&NSString::from_str("B"));
+                pop.selectItemAtIndex(rng.range(2) as isize);
+                unsafe {
+                    let _: () = msg_send![ctrl_obj, diskGraphPopupChanged: &*pop];
+                    let _: () = msg_send![ctrl_obj, netGraphPopupChanged: &*pop];
+                    let _: () =
+                        msg_send![ctrl_obj, menuClearCpuHistory: std::ptr::null::<AnyObject>()];
+                    let _: Option<Retained<NSMenu>> =
+                        msg_send![ctrl_obj, applicationDockMenu: &*app];
+                }
+            }
+            _ => {
+                // Context menu non-modal actions + window occlusion + thermal/workspace notifications
+                unsafe {
+                    match rng.range(5) {
+                        0 => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                windowDidChangeOcclusionState: std::ptr::null::<AnyObject>()
+                            ];
+                        }
+                        1 => {
+                            let _: () =
+                                msg_send![ctrl_obj, contextInspect: std::ptr::null::<AnyObject>()];
+                        }
+                        2 => {
+                            let _: () =
+                                msg_send![ctrl_obj, contextCopyPid: std::ptr::null::<AnyObject>()];
+                        }
+                        3 => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                contextCopyPath: std::ptr::null::<AnyObject>()
+                            ];
+                        }
+                        _ => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                systemPowerOrThermalChanged: std::ptr::null::<AnyObject>()
+                            ];
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                workspaceAppsChanged: std::ptr::null::<AnyObject>()
+                            ];
+                        }
                     }
                 }
             }
@@ -1301,6 +1595,7 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
     let bg_done_tx = Arc::clone(&bg_done);
     let bg_notify = std::thread::spawn(move || {
         let nc = objc2_foundation::NSNotificationCenter::defaultCenter();
+        let ws_nc = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
         unsafe {
             nc.postNotificationName_object(
                 objc2_foundation::NSProcessInfoThermalStateDidChangeNotification,
@@ -1308,6 +1603,14 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
             );
             nc.postNotificationName_object(
                 objc2_foundation::NSProcessInfoPowerStateDidChangeNotification,
+                None,
+            );
+            ws_nc.postNotificationName_object(
+                objc2_app_kit::NSWorkspaceDidLaunchApplicationNotification,
+                None,
+            );
+            ws_nc.postNotificationName_object(
+                objc2_app_kit::NSWorkspaceDidTerminateApplicationNotification,
                 None,
             );
         }

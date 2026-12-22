@@ -2444,18 +2444,43 @@ impl AppController {
     }
 
     #[cfg(feature = "ui-fuzzer")]
+    pub(crate) fn fuzz_has_display_link(&self) -> bool {
+        self.ivars().state.borrow().display_link.is_some()
+    }
+
+    #[cfg(feature = "ui-fuzzer")]
+    pub(crate) fn fuzz_has_deferred_scroll_snap(&self) -> bool {
+        self.ivars().state.borrow().deferred_scroll_snap.is_some()
+    }
+
+    #[cfg(feature = "ui-fuzzer")]
+    pub(crate) fn fuzz_exercise_inspector_buttons(&self, mtm: MainThreadMarker) {
+        let tags: Vec<isize> = self.ivars().inspectors.borrow().keys().copied().collect();
+        let ctrl_obj: &AnyObject = self.as_ref();
+        for tag in tags {
+            let btn = NSButton::initWithFrame(
+                mtm.alloc(),
+                CGRect::new(CGPoint::ZERO, CGSize::new(60.0, 24.0)),
+            );
+            btn.setTag(tag);
+            let sf = NSSearchField::initWithFrame(
+                mtm.alloc(),
+                CGRect::new(CGPoint::ZERO, CGSize::new(120.0, 22.0)),
+            );
+            sf.setTag(tag);
+            sf.setStringValue(&NSString::from_str("dylib"));
+            unsafe {
+                let _: () = msg_send![ctrl_obj, inspectorFilterFds: &*sf];
+                let _: () = msg_send![ctrl_obj, inspectorRefreshFds: &*btn];
+                let _: () = msg_send![ctrl_obj, inspectorCopyFds: &*btn];
+                let _: () = msg_send![ctrl_obj, inspectorInspectParent: &*btn];
+            }
+        }
+    }
+
+    #[cfg(feature = "ui-fuzzer")]
     pub(crate) fn fuzz_teardown(&self) {
         let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
-        let self_ptr = (self as *const AppController) as *mut c_void;
-        let t_gate = unsafe { MainCallbackGate::new(on_thermal_or_power_trampoline, self_ptr) };
-        if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
-            *tg = Some(t_gate);
-        }
-        let w_gate = unsafe { MainCallbackGate::new(on_workspace_apps_trampoline, self_ptr) };
-        if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
-            *wg = Some(w_gate);
-        }
-
         let def_nc = NSNotificationCenter::defaultCenter();
         unsafe {
             ws_nc.removeObserver(self);
@@ -2464,6 +2489,11 @@ impl AppController {
         self.ivars().menubar.borrow_mut().disable();
         if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
             if let Some(gate) = tg.take() {
+                gate.invalidate();
+            }
+        }
+        if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
+            if let Some(gate) = wg.take() {
                 gate.invalidate();
             }
         }
