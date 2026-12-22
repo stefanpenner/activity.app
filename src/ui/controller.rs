@@ -123,10 +123,10 @@ pub struct AppControllerIvars {
     menubar: RefCell<MenuBarMeter>,
     inspectors: RefCell<HashMap<isize, Rc<RefCell<InspectorWindow>>>>,
     sample_windows: RefCell<Vec<Rc<SampleViewerWindow>>>,
-    /// Thread-safe main-queue trampoline for `NSProcessInfo` thermal/power notifications,
-    /// which Foundation posts on a background GCD worker thread (`libsystem_notify`).
-    /// Never accesses `RefCell` or AppKit from the delivering background thread!
+    /// Thread-safe main-queue trampolines for system notifications (`NSProcessInfo` thermal/power
+    /// and `NSWorkspace` launch/terminate), ensuring zero `RefCell` or AppKit access off main.
     thermal_gate: Mutex<Option<Arc<MainCallbackGate>>>,
+    workspace_gate: Mutex<Option<Arc<MainCallbackGate>>>,
 }
 
 define_class!(
@@ -152,6 +152,16 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_closed(&self, _app: &NSApplication) -> bool {
+            !self.ivars().menubar.borrow().is_enabled()
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _app: &NSApplication, has_visible_windows: bool) -> bool {
+            if !has_visible_windows {
+                unsafe {
+                    let _: () = msg_send![self, menuShowMainWindow: std::ptr::null::<AnyObject>()];
+                }
+            }
             true
         }
 
@@ -175,6 +185,10 @@ define_class!(
         if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
             *tg = Some(t_gate);
         }
+        let w_gate = unsafe { MainCallbackGate::new(on_workspace_apps_trampoline, self_ptr) };
+        if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
+            *wg = Some(w_gate);
+        }
 
         let def_nc = NSNotificationCenter::defaultCenter();
             unsafe {
@@ -184,6 +198,11 @@ define_class!(
             self.ivars().menubar.borrow_mut().disable();
             if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
                 if let Some(gate) = tg.take() {
+                    gate.invalidate();
+                }
+            }
+            if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
+                if let Some(gate) = wg.take() {
                     gate.invalidate();
                 }
             }
@@ -300,9 +319,14 @@ define_class!(
     impl AppController {
         #[unsafe(method(workspaceAppsChanged:))]
         fn on_workspace_apps_changed(&self, _note: &NSNotification) {
-            let (wpids, anames) = collect_workspace_apps();
-            if let Some(ref s) = self.ivars().state.borrow().sampler {
-                s.update_workspace_apps(wpids, anames);
+            let gate_opt = self
+                .ivars()
+                .workspace_gate
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(gate) = gate_opt {
+                gate.enqueue_on_main_queue();
             }
         }
 
@@ -1168,6 +1192,7 @@ impl AppController {
             inspectors: RefCell::new(HashMap::new()),
             sample_windows: RefCell::new(Vec::new()),
             thermal_gate: Mutex::new(None),
+            workspace_gate: Mutex::new(None),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -1195,6 +1220,7 @@ impl AppController {
             )
         };
         window.setTitle(&NSString::from_str("Activity Monitor"));
+        unsafe { window.setReleasedWhenClosed(false) };
         window.setMinSize(CGSize::new(780.0, 420.0));
         window.setToolbarStyle(NSWindowToolbarStyle::Unified);
         window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
@@ -1396,6 +1422,10 @@ impl AppController {
         let t_gate = unsafe { MainCallbackGate::new(on_thermal_or_power_trampoline, self_ptr) };
         if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
             *tg = Some(t_gate);
+        }
+        let w_gate = unsafe { MainCallbackGate::new(on_workspace_apps_trampoline, self_ptr) };
+        if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
+            *wg = Some(w_gate);
         }
 
         let def_nc = NSNotificationCenter::defaultCenter();
@@ -1951,15 +1981,23 @@ impl AppController {
     /// Starts or pauses the ProMotion 120 Hz `CADisplayLink` so smooth graphs run at
     /// adaptive 15–120 Hz ONLY when enabled + visible + unpaused, and sleep at 0 Hz otherwise.
     fn sync_display_link(&self) {
-        let (want_active, existing_dl, bottom_opt) = {
-            let st = self.ivars().state.borrow();
-            let active = st.smooth_graphs
-                && !st.headless_fuzz
-                && !st.paused
-                && !st.app_hidden
-                && !st.main_occluded;
-            (active, st.display_link.clone(), st.bottom.clone())
+        let (smooth_enabled, want_active, existing_dl, bottom_opt) = {
+            let mut st = self.ivars().state.borrow_mut();
+            let smooth = st.smooth_graphs && !st.headless_fuzz;
+            let active = smooth && !st.paused && !st.app_hidden && !st.main_occluded;
+            // If user toggled Smooth 120Hz Graphs OFF, immediately detach & invalidate the
+            // display link so it releases its strong target reference to AppController.
+            let taken_if_off = if !smooth { st.display_link.take() } else { None };
+            if let Some(old_link) = taken_if_off {
+                drop(st);
+                unsafe {
+                    let _: () = msg_send![&*old_link, invalidate];
+                }
+                return;
+            }
+            (smooth, active, st.display_link.clone(), st.bottom.clone())
         };
+        let _ = smooth_enabled;
 
         if let Some(link) = existing_dl {
             unsafe {
@@ -2139,6 +2177,15 @@ impl AppController {
                 s.set_low_power_mode(lpm);
             }
             self.update_window_subtitle();
+        });
+    }
+
+    fn handle_workspace_apps_on_main(&self) {
+        autoreleasepool(|_| {
+            let (wpids, anames) = collect_workspace_apps();
+            if let Some(ref s) = self.ivars().state.borrow().sampler {
+                s.update_workspace_apps(wpids, anames);
+            }
         });
     }
 
@@ -2404,6 +2451,10 @@ impl AppController {
         if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
             *tg = Some(t_gate);
         }
+        let w_gate = unsafe { MainCallbackGate::new(on_workspace_apps_trampoline, self_ptr) };
+        if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
+            *wg = Some(w_gate);
+        }
 
         let def_nc = NSNotificationCenter::defaultCenter();
         unsafe {
@@ -2456,6 +2507,14 @@ extern "C" fn on_thermal_or_power_trampoline(ctx: *mut c_void) {
     }
     let ctrl = unsafe { &*(ctx as *const AppController) };
     ctrl.handle_system_power_or_thermal_on_main();
+}
+
+extern "C" fn on_workspace_apps_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let ctrl = unsafe { &*(ctx as *const AppController) };
+    ctrl.handle_workspace_apps_on_main();
 }
 
 fn make_symbol_button(

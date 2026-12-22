@@ -350,12 +350,14 @@ fn spawn_sample_into_textview(
             text: String,
         }
         extern "C" fn apply_sample(ctx: *mut std::ffi::c_void) {
-            let done = unsafe { Box::from_raw(ctx as *mut SampleDone) };
-            let tv: Retained<NSTextView> =
-                unsafe { Retained::from_raw(done.tv_raw as *mut NSTextView).unwrap() };
-            if done.generation == done.latest_gen.load(Ordering::Acquire) {
-                tv.setString(&NSString::from_str(&done.text));
-            }
+            objc2::rc::autoreleasepool(|_| {
+                let done = unsafe { Box::from_raw(ctx as *mut SampleDone) };
+                let tv: Retained<NSTextView> =
+                    unsafe { Retained::from_raw(done.tv_raw as *mut NSTextView).unwrap() };
+                if done.generation == done.latest_gen.load(Ordering::Acquire) {
+                    tv.setString(&NSString::from_str(&done.text));
+                }
+            });
         }
         unsafe extern "C" {
             static _dispatch_main_q: std::ffi::c_void;
