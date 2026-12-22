@@ -1319,7 +1319,7 @@ impl AppController {
         };
         window.setTitle(&NSString::from_str("Activity Monitor"));
         unsafe { window.setReleasedWhenClosed(false) };
-        window.setMinSize(CGSize::new(780.0, 420.0));
+        window.setMinSize(CGSize::new(820.0, 440.0));
         window.setToolbarStyle(NSWindowToolbarStyle::Unified);
         window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
         window.setTitlebarAppearsTransparent(true);
@@ -1369,7 +1369,7 @@ impl AppController {
 
         let search = NSSearchField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::ZERO, CGSize::new(244.0, 24.0)),
+            CGRect::new(CGPoint::ZERO, CGSize::new(220.0, 24.0)),
         );
         search.setPlaceholderString(Some(&NSString::from_str("Search")));
         unsafe { search.setDelegate(Some(ProtocolObject::from_ref(self))) };
@@ -2589,6 +2589,50 @@ impl AppController {
     #[cfg(feature = "ui-fuzzer")]
     pub(crate) fn fuzz_has_deferred_scroll_snap(&self) -> bool {
         self.ivars().state.borrow().deferred_scroll_snap.is_some()
+    }
+
+    #[cfg(feature = "ui-fuzzer")]
+    pub(crate) fn fuzz_open_inspector_for_row(
+        &self,
+        mtm: MainThreadMarker,
+        row: &crate::model::ProcessRow,
+    ) -> Rc<RefCell<InspectorWindow>> {
+        let owner: &AnyObject = self.as_ref();
+        let tag = {
+            let mut st = self.ivars().state.borrow_mut();
+            let t = st.next_inspector_tag;
+            st.next_inspector_tag += 1;
+            t
+        };
+        let insp = InspectorWindow::open(mtm, row, Some("bash"), None, owner, tag);
+        insp.panel.orderOut(None);
+        let rc = Rc::new(RefCell::new(insp));
+        self.ivars().inspectors.borrow_mut().insert(tag, Rc::clone(&rc));
+        rc
+    }
+
+    #[cfg(feature = "ui-fuzzer")]
+    pub(crate) fn fuzz_show_all_monitors(
+        &self,
+        mtm: MainThreadMarker,
+        topo: &crate::model::CpuTopology,
+    ) -> Vec<(&'static str, Retained<objc2_app_kit::NSPanel>)> {
+        let mut out = Vec::new();
+        self.with_monitors(|mon| {
+            let p1 = mon.show_cpu_usage(mtm, topo);
+            p1.orderOut(None);
+            out.push(("CpuUsage", p1));
+            let p2 = mon.show_cpu_history(mtm, topo);
+            p2.orderOut(None);
+            out.push(("CpuHistory", p2));
+            let p3 = mon.show_gpu_history(mtm);
+            p3.orderOut(None);
+            out.push(("GpuHistory", p3));
+            let p4 = mon.show_apple_silicon_hud(mtm);
+            p4.orderOut(None);
+            out.push(("AppleSiliconHud", p4));
+        });
+        out
     }
 
     #[cfg(feature = "ui-fuzzer")]

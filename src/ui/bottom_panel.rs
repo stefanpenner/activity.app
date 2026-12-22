@@ -14,7 +14,8 @@ use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSColor, NSColorSpace, NSControlSize, NSFont, NSFontAttributeName,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
-    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSPopUpButton, NSTextAlignment, NSView,
+    NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSPopUpButton,
+    NSTextAlignment, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
@@ -54,6 +55,7 @@ fn make_text_attrs(
 ) -> Retained<NSDictionary<NSString, AnyObject>> {
     let para = NSMutableParagraphStyle::new();
     para.setAlignment(align);
+    para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     let keys: &[&NSString] = unsafe {
         &[
             NSFontAttributeName,
@@ -329,7 +331,7 @@ impl BottomFooterView {
         }
         let pad = 10.0;
         let inner_w = (zone_w - pad * 2.0).max(40.0);
-        let key_w = (inner_w * 0.60).min(114.0);
+        let key_w = (inner_w * 0.63).min(116.0);
         let val_w = inner_w - key_w;
         let iv = self.ivars();
         let val_attrs = match tint {

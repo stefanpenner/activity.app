@@ -12,16 +12,208 @@ use crate::ui::graphs::{GraphData, GraphView};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, DeclaredClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSFloatingWindowLevel,
-    NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
-    NSGraphicsContext, NSNormalWindowLevel, NSPanel, NSTextAlignment, NSTextField, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSFocusRingType, NSFont,
+    NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+    NSGraphicsContext, NSLineBreakMode, NSNormalWindowLevel, NSPanel, NSTextAlignment, NSTextField,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
-use objc2_foundation::{MainThreadMarker, NSProcessInfo, NSProcessInfoThermalState, NSRect, NSString};
-use std::cell::Cell;
+use objc2_foundation::{
+    MainThreadMarker, NSProcessInfo, NSProcessInfoThermalState, NSRect, NSSize, NSString,
+};
+use std::cell::{Cell, RefCell};
+
+fn single_line_tail(lbl: &NSTextField) {
+    lbl.setUsesSingleLineMode(true);
+    lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    lbl.setFocusRingType(NSFocusRingType::None);
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic layout containers for resizable monitor windows
+// ---------------------------------------------------------------------------
+
+struct CpuUsageRootIvars {
+    graph: RefCell<Option<Retained<GraphView>>>,
+    caption: RefCell<Option<Retained<NSTextField>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CpuUsageRootIvars]
+    struct CpuUsageRootView;
+
+    impl CpuUsageRootView {
+        #[unsafe(method(layout))]
+        fn layout_view(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.apply_layout();
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, _old: NSSize) {
+            self.apply_layout();
+        }
+    }
+);
+
+impl CpuUsageRootView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(CpuUsageRootIvars {
+            graph: RefCell::new(None),
+            caption: RefCell::new(None),
+        });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setAutoresizesSubviews(false);
+        v
+    }
+
+    fn apply_layout(&self) {
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+        if let Some(ref c) = *self.ivars().caption.borrow() {
+            c.setFrame(CGRect::new(
+                CGPoint::new(10.0, 6.0),
+                CGSize::new((w - 20.0).max(40.0), 16.0),
+            ));
+        }
+        if let Some(ref g) = *self.ivars().graph.borrow() {
+            g.setFrame(CGRect::new(
+                CGPoint::new(10.0, 26.0),
+                CGSize::new((w - 20.0).max(40.0), (h - 36.0).max(40.0)),
+            ));
+        }
+    }
+}
+
+struct CpuHistoryGridIvars {
+    cols: usize,
+    rows: usize,
+    cells: RefCell<Vec<(Retained<NSTextField>, Retained<GraphView>)>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CpuHistoryGridIvars]
+    struct CpuHistoryGridView;
+
+    impl CpuHistoryGridView {
+        #[unsafe(method(layout))]
+        fn layout_view(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.apply_layout();
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, _old: NSSize) {
+            self.apply_layout();
+        }
+    }
+);
+
+impl CpuHistoryGridView {
+    fn new(mtm: MainThreadMarker, frame: NSRect, cols: usize, rows: usize) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(CpuHistoryGridIvars {
+            cols: cols.max(1),
+            rows: rows.max(1),
+            cells: RefCell::new(Vec::new()),
+        });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setAutoresizesSubviews(false);
+        v
+    }
+
+    fn apply_layout(&self) {
+        let b = self.bounds();
+        let cols = self.ivars().cols;
+        let rows = self.ivars().rows;
+        let pad = 10.0;
+        let gap_x = 8.0;
+        let gap_y = 8.0;
+        let cell_w = ((b.size.width - pad * 2.0 - gap_x * ((cols - 1) as f64)) / (cols as f64))
+            .max(60.0);
+        let cell_h = ((b.size.height - pad * 2.0 - gap_y * ((rows - 1) as f64)) / (rows as f64))
+            .max(36.0);
+        let lbl_h = 14.0;
+        let lbl_gap = 2.0;
+        let graph_h = (cell_h - lbl_h - lbl_gap).max(16.0);
+
+        for (i, (lbl, gv)) in self.ivars().cells.borrow().iter().enumerate() {
+            let r = i / cols;
+            let c = i % cols;
+            let x = pad + (c as f64) * (cell_w + gap_x);
+            let cell_top = b.size.height - pad - (r as f64) * (cell_h + gap_y);
+            lbl.setFrame(CGRect::new(
+                CGPoint::new(x, cell_top - lbl_h),
+                CGSize::new(cell_w, lbl_h),
+            ));
+            gv.setFrame(CGRect::new(
+                CGPoint::new(x, cell_top - cell_h),
+                CGSize::new(cell_w, graph_h),
+            ));
+        }
+    }
+}
+
+struct GpuHistoryRootIvars {
+    header: RefCell<Option<Retained<NSTextField>>>,
+    graph: RefCell<Option<Retained<GraphView>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = GpuHistoryRootIvars]
+    struct GpuHistoryRootView;
+
+    impl GpuHistoryRootView {
+        #[unsafe(method(layout))]
+        fn layout_view(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.apply_layout();
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, _old: NSSize) {
+            self.apply_layout();
+        }
+    }
+);
+
+impl GpuHistoryRootView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(GpuHistoryRootIvars {
+            header: RefCell::new(None),
+            graph: RefCell::new(None),
+        });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setAutoresizesSubviews(false);
+        v
+    }
+
+    fn apply_layout(&self) {
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+        if let Some(ref hdr) = *self.ivars().header.borrow() {
+            hdr.setFrame(CGRect::new(
+                CGPoint::new(12.0, (h - 28.0).max(12.0)),
+                CGSize::new((w - 24.0).max(80.0), 18.0),
+            ));
+        }
+        if let Some(ref g) = *self.ivars().graph.borrow() {
+            g.setFrame(CGRect::new(
+                CGPoint::new(12.0, 12.0),
+                CGSize::new((w - 24.0).max(80.0), (h - 46.0).max(40.0)),
+            ));
+        }
+    }
+}
 
 struct HudBarIvars {
     fraction: Cell<f64>,
@@ -307,6 +499,7 @@ impl AuxiliaryMonitors {
             false,
         );
         panel.setTitle(&NSString::from_str("CPU Usage"));
+        panel.setContentMinSize(CGSize::new(240.0, 110.0));
         unsafe { panel.setReleasedWhenClosed(false) };
         panel.setLevel(if self.keep_on_top {
             NSFloatingWindowLevel
@@ -314,7 +507,7 @@ impl AuxiliaryMonitors {
             NSNormalWindowLevel
         });
 
-        let root = NSView::initWithFrame(mtm.alloc(), CGRect::new(CGPoint::ZERO, rect.size));
+        let root = CpuUsageRootView::new(mtm, CGRect::new(CGPoint::ZERO, rect.size));
         let graph = GraphView::new(
             mtm,
             CGRect::new(CGPoint::new(10.0, 26.0), CGSize::new(w - 20.0, h - 36.0)),
@@ -324,10 +517,6 @@ impl AuxiliaryMonitors {
                 compact_dock: false,
             },
             true,
-        );
-        graph.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         root.addSubview(&graph);
 
@@ -340,15 +529,18 @@ impl AuxiliaryMonitors {
             format!("{} Cores", topo.total_cores)
         };
         let caption = NSTextField::labelWithString(&NSString::from_str(&caption_text), mtm);
-        caption.setFrame(CGRect::new(CGPoint::new(10.0, 5.0), CGSize::new(w - 20.0, 16.0)));
         caption.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             10.5,
             unsafe { NSFontWeightSemibold },
         )));
         caption.setTextColor(Some(&NSColor::secondaryLabelColor()));
         caption.setAlignment(NSTextAlignment::Center);
-        caption.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        single_line_tail(&caption);
         root.addSubview(&caption);
+
+        *root.ivars().graph.borrow_mut() = Some(graph.clone());
+        *root.ivars().caption.borrow_mut() = Some(caption.clone());
+        root.apply_layout();
 
         panel.setContentView(Some(&root));
         let ret = panel.clone();
@@ -366,8 +558,11 @@ impl AuxiliaryMonitors {
         let cell_w = 190.0;
         let cell_h = 84.0;
         let pad = 10.0;
-        let w = (cols as f64) * cell_w + pad * 2.0;
-        let h = (rows as f64) * cell_h + pad * 2.0;
+        let gap = 8.0;
+        let w = (cols as f64) * cell_w + pad * 2.0 + gap * ((cols - 1) as f64);
+        let h = (rows as f64) * cell_h + pad * 2.0 + gap * ((rows - 1) as f64);
+        let min_w = (cols as f64) * 110.0 + pad * 2.0 + gap * ((cols - 1) as f64);
+        let min_h = (rows as f64) * 54.0 + pad * 2.0 + gap * ((rows - 1) as f64);
 
         let rect = CGRect::new(CGPoint::new(120.0, 260.0), CGSize::new(w, h));
         let style = NSWindowStyleMask::Titled
@@ -382,6 +577,7 @@ impl AuxiliaryMonitors {
             false,
         );
         panel.setTitle(&NSString::from_str("CPU History"));
+        panel.setContentMinSize(CGSize::new(min_w, min_h));
         unsafe { panel.setReleasedWhenClosed(false) };
         panel.setLevel(if self.keep_on_top {
             NSFloatingWindowLevel
@@ -389,15 +585,10 @@ impl AuxiliaryMonitors {
             NSNormalWindowLevel
         });
 
-        let root = NSView::initWithFrame(mtm.alloc(), CGRect::new(CGPoint::ZERO, rect.size));
+        let root = CpuHistoryGridView::new(mtm, CGRect::new(CGPoint::ZERO, rect.size), cols, rows);
         let mut graphs = Vec::with_capacity(n);
 
         for i in 0..n {
-            let r = i / cols;
-            let c = i % cols;
-            let x = pad + (c as f64) * cell_w + 4.0;
-            let y = h - pad - ((r + 1) as f64) * cell_h + 4.0;
-
             let cluster = if topo.eff_cores > 0 {
                 if i < topo.perf_cores {
                     format!("Core {} — {}", i + 1, topo.perf_name)
@@ -409,25 +600,24 @@ impl AuxiliaryMonitors {
             };
 
             let lbl = NSTextField::labelWithString(&NSString::from_str(&cluster), mtm);
-            lbl.setFrame(CGRect::new(
-                CGPoint::new(x, y + cell_h - 22.0),
-                CGSize::new(cell_w - 10.0, 14.0),
-            ));
             lbl.setFont(Some(&NSFont::systemFontOfSize_weight(10.0, unsafe {
                 NSFontWeightSemibold
             })));
             lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            single_line_tail(&lbl);
             root.addSubview(&lbl);
 
             let gv = GraphView::new(
                 mtm,
-                CGRect::new(CGPoint::new(x, y), CGSize::new(cell_w - 10.0, cell_h - 24.0)),
+                CGRect::new(CGPoint::ZERO, CGSize::new(cell_w, cell_h - 16.0)),
                 GraphData::CpuStacked(Vec::new()),
                 true,
             );
             root.addSubview(&gv);
+            root.ivars().cells.borrow_mut().push((lbl, gv.clone()));
             graphs.push(gv);
         }
+        root.apply_layout();
 
         panel.setContentView(Some(&root));
         let ret = panel.clone();
@@ -439,8 +629,8 @@ impl AuxiliaryMonitors {
         if let Some((ref p, _, _)) = self.gpu_history_panel {
             return p.clone();
         }
-        let w = 440.0;
-        let h = 190.0;
+        let w = 480.0;
+        let h = 200.0;
         let rect = CGRect::new(CGPoint::new(160.0, 220.0), CGSize::new(w, h));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -454,19 +644,16 @@ impl AuxiliaryMonitors {
             false,
         );
         panel.setTitle(&NSString::from_str("GPU History"));
+        panel.setContentMinSize(CGSize::new(340.0, 150.0));
         unsafe { panel.setReleasedWhenClosed(false) };
 
-        let root = NSView::initWithFrame(mtm.alloc(), CGRect::new(CGPoint::ZERO, rect.size));
+        let root = GpuHistoryRootView::new(mtm, CGRect::new(CGPoint::ZERO, rect.size));
         let header = NSTextField::labelWithString(&NSString::from_str("GPU"), mtm);
-        header.setFrame(CGRect::new(CGPoint::new(12.0, h - 28.0), CGSize::new(w - 24.0, 18.0)));
         header.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             11.5,
             unsafe { NSFontWeightSemibold },
         )));
-        header.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
+        single_line_tail(&header);
         root.addSubview(&header);
 
         let gv = GraphView::new(
@@ -475,11 +662,11 @@ impl AuxiliaryMonitors {
             GraphData::GpuHistory(Vec::new()),
             true,
         );
-        gv.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
         root.addSubview(&gv);
+
+        *root.ivars().header.borrow_mut() = Some(header.clone());
+        *root.ivars().graph.borrow_mut() = Some(gv.clone());
+        root.apply_layout();
 
         panel.setContentView(Some(&root));
         let ret = panel.clone();
@@ -491,8 +678,8 @@ impl AuxiliaryMonitors {
         if let Some(ref hud) = self.apple_silicon_hud {
             return hud.panel.clone();
         }
-        let w = 428.0;
-        let h = 486.0;
+        let w = 456.0;
+        let h = 510.0;
         let rect = CGRect::new(CGPoint::new(200.0, 180.0), CGSize::new(w, h));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -505,6 +692,8 @@ impl AuxiliaryMonitors {
             false,
         );
         panel.setTitle(&NSString::from_str("Apple Silicon HUD"));
+        panel.setContentMinSize(CGSize::new(w, h));
+        panel.setContentMaxSize(CGSize::new(w, h));
         unsafe { panel.setReleasedWhenClosed(false) };
         panel.setLevel(NSFloatingWindowLevel);
         panel.setMovableByWindowBackground(true);
@@ -563,19 +752,20 @@ impl AuxiliaryMonitors {
                 NSColor::labelColor()
             };
             l.setTextColor(Some(&color));
+            single_line_tail(&l);
             root.addSubview(&l);
             l
         };
 
         let pad = 14.0;
-        let inner_w = w - pad * 2.0;
+        let inner_w = w - pad * 2.0; // 428.0
 
-        // Top Header: Chip name + Thermal state pill + ProMotion Hz / Display Nits
+        // Top Header: Chip name + Thermal state pill (8pt horizontal gap) + Display strip
         let chip_lbl = mk_lbl(
             "Apple Silicon",
             pad,
-            h - 26.0,
-            inner_w - 130.0,
+            482.0,
+            inner_w - 120.0,
             18.0,
             13.0,
             unsafe { NSFontWeightSemibold },
@@ -584,9 +774,9 @@ impl AuxiliaryMonitors {
         );
         let thermal_lbl = mk_lbl(
             "● Nominal",
-            w - pad - 120.0,
-            h - 25.0,
-            120.0,
+            w - pad - 112.0,
+            483.0,
+            112.0,
             16.0,
             11.0,
             unsafe { NSFontWeightSemibold },
@@ -596,7 +786,7 @@ impl AuxiliaryMonitors {
         let display_lbl = mk_lbl(
             "ProMotion -- Hz · -- nits",
             pad,
-            h - 42.0,
+            466.0,
             inner_w,
             14.0,
             10.0,
@@ -605,38 +795,38 @@ impl AuxiliaryMonitors {
             true,
         );
 
-        // Power Deck: Big Total Watts + Sys Wall Power + 4-Rail Segmented Bar + Power Graph
+        // Power Deck: Full-width Total Watts + Full-width 4-Rail Breakdown + Segmented Bar + Power Graph
         let watts_total_lbl = mk_lbl(
             "-- W",
             pad,
-            h - 72.0,
-            168.0,
+            436.0,
+            inner_w,
             24.0,
-            18.0,
+            17.0,
             unsafe { NSFontWeightBold },
             NSTextAlignment::Left,
             false,
         );
         let watts_split_lbl = mk_lbl(
             "CPU -- · GPU -- · ANE -- · DRAM --",
-            pad + 150.0,
-            h - 68.0,
-            inner_w - 150.0,
-            15.0,
+            pad,
+            420.0,
+            inner_w,
+            14.0,
             10.0,
             unsafe { NSFontWeightMedium },
-            NSTextAlignment::Right,
+            NSTextAlignment::Left,
             true,
         );
         let power_rail_bar = HudPowerRailView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 84.0), CGSize::new(inner_w, 7.0)),
+            CGRect::new(CGPoint::new(pad, 408.0), CGSize::new(inner_w, 7.0)),
         );
         root.addSubview(&power_rail_bar);
 
         let watts_graph = GraphView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 150.0), CGSize::new(inner_w, 60.0)),
+            CGRect::new(CGPoint::new(pad, 342.0), CGSize::new(inner_w, 60.0)),
             GraphData::SingleArea {
                 values: Vec::new(),
                 fixed_max: None,
@@ -648,11 +838,11 @@ impl AuxiliaryMonitors {
         );
         root.addSubview(&watts_graph);
 
-        // Live Per-Core P+E Cluster Mini-Meter (all cores live!)
+        // Live Per-Core P+E Cluster Mini-Meter
         let _cores_hdr = mk_lbl(
             "LIVE PER-CORE UTILIZATION (P-CORES · E-CORES)",
             pad,
-            h - 168.0,
+            322.0,
             inner_w,
             13.0,
             9.5,
@@ -662,7 +852,7 @@ impl AuxiliaryMonitors {
         );
         let core_bars = GraphView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 210.0), CGSize::new(inner_w, 40.0)),
+            CGRect::new(CGPoint::new(pad, 278.0), CGSize::new(inner_w, 40.0)),
             GraphData::CoreBars {
                 cores: Vec::new(),
                 perf_cores: 0,
@@ -676,7 +866,7 @@ impl AuxiliaryMonitors {
         let _clk_hdr = mk_lbl(
             "LIVE SILICON DVFS CLOCKS",
             pad,
-            h - 228.0,
+            258.0,
             inner_w,
             13.0,
             9.5,
@@ -687,7 +877,7 @@ impl AuxiliaryMonitors {
         let pcore_clk_lbl = mk_lbl(
             "P-Cluster: -- MHz",
             pad,
-            h - 245.0,
+            240.0,
             inner_w,
             15.0,
             11.0,
@@ -697,7 +887,7 @@ impl AuxiliaryMonitors {
         );
         let pcore_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 255.0), CGSize::new(inner_w, 6.0)),
+            CGRect::new(CGPoint::new(pad, 231.0), CGSize::new(inner_w, 6.0)),
             (0.20, 0.58, 0.98),
         );
         root.addSubview(&pcore_bar);
@@ -705,7 +895,7 @@ impl AuxiliaryMonitors {
         let ecore_clk_lbl = mk_lbl(
             "E-Cluster: -- MHz",
             pad,
-            h - 274.0,
+            211.0,
             inner_w,
             15.0,
             11.0,
@@ -715,7 +905,7 @@ impl AuxiliaryMonitors {
         );
         let ecore_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 284.0), CGSize::new(inner_w, 6.0)),
+            CGRect::new(CGPoint::new(pad, 202.0), CGSize::new(inner_w, 6.0)),
             (0.19, 0.82, 0.35),
         );
         root.addSubview(&ecore_bar);
@@ -723,7 +913,7 @@ impl AuxiliaryMonitors {
         let gpu_clk_lbl = mk_lbl(
             "GPU Core:  -- MHz",
             pad,
-            h - 303.0,
+            182.0,
             inner_w,
             15.0,
             11.0,
@@ -733,17 +923,17 @@ impl AuxiliaryMonitors {
         );
         let gpu_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 313.0), CGSize::new(inner_w, 6.0)),
+            CGRect::new(CGPoint::new(pad, 173.0), CGSize::new(inner_w, 6.0)),
             (0.75, 0.35, 0.95),
         );
         root.addSubview(&gpu_bar);
 
-        // Unified Memory Bandwidth (PMP/DCS BW) + Metal GPU Working Set
+        // Unified Memory Bandwidth (PMP/DCS BW) — non-overlapping 8pt gap between header & value
         let _bw_hdr = mk_lbl(
-            "UNIFIED MEMORY BANDWIDTH",
+            "MEMORY BANDWIDTH",
             pad,
-            h - 336.0,
-            inner_w * 0.48,
+            150.0,
+            134.0,
             13.0,
             9.5,
             unsafe { NSFontWeightSemibold },
@@ -752,9 +942,9 @@ impl AuxiliaryMonitors {
         );
         let bw_val_lbl = mk_lbl(
             "-- GB/s",
-            pad + inner_w * 0.42,
-            h - 337.0,
-            inner_w * 0.58,
+            pad + 142.0,
+            149.0,
+            inner_w - 142.0,
             15.0,
             10.5,
             unsafe { NSFontWeightMedium },
@@ -763,16 +953,17 @@ impl AuxiliaryMonitors {
         );
         let bw_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 349.0), CGSize::new(inner_w, 7.0)),
+            CGRect::new(CGPoint::new(pad, 138.0), CGSize::new(inner_w, 7.0)),
             (0.22, 0.83, 0.98),
         );
         root.addSubview(&bw_bar);
 
+        // Metal GPU Working Set — non-overlapping 8pt gap between header & value
         let _vram_hdr = mk_lbl(
             "METAL GPU WORKING SET",
             pad,
-            h - 372.0,
-            inner_w * 0.50,
+            115.0,
+            172.0,
             13.0,
             9.5,
             unsafe { NSFontWeightSemibold },
@@ -781,9 +972,9 @@ impl AuxiliaryMonitors {
         );
         let vram_val_lbl = mk_lbl(
             "-- / --",
-            pad + inner_w * 0.50,
-            h - 373.0,
-            inner_w * 0.50,
+            pad + 180.0,
+            114.0,
+            inner_w - 180.0,
             15.0,
             10.5,
             unsafe { NSFontWeightMedium },
@@ -792,7 +983,7 @@ impl AuxiliaryMonitors {
         );
         let vram_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 385.0), CGSize::new(inner_w, 7.0)),
+            CGRect::new(CGPoint::new(pad, 103.0), CGSize::new(inner_w, 7.0)),
             (0.20, 0.58, 0.98),
         );
         root.addSubview(&vram_bar);
@@ -812,7 +1003,7 @@ impl AuxiliaryMonitors {
         let sensors_lbl = mk_lbl(
             "Die -- °C  ·  SSD -- °C  ·  Batt -- °C",
             pad,
-            60.0,
+            59.0,
             inner_w,
             15.0,
             11.0,
@@ -823,7 +1014,7 @@ impl AuxiliaryMonitors {
         let fans_lbl = mk_lbl(
             "Cooling Fans: --",
             pad,
-            42.0,
+            40.0,
             inner_w,
             15.0,
             10.5,

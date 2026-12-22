@@ -2,6 +2,15 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.1] - 2026-12-21
+
+### Fixes
+- **Process Inspector layout**: Rebuilt `InspectorWindow` with deterministic `layout` / `resizeSubviewsWithOldSize:` containers and `480×500` minimum content size so `NSTabView` never overlaps the header, `Memory` & `Statistics` rows stay top-anchored at large window sizes, `Open Files and Ports` text view tracks window width, `Executable Path` middle-truncates with a full-path tooltip, and the initial focus ring around `Parent Process` is cleared.
+- **Floating monitors & HUD**: Made `CPU History` dynamically scale its per-core grid on resize, added minimum window sizes and single-line tail truncation to `CPU Usage`, `GPU History`, and `Sample Viewer`, and eliminated horizontal label overlaps in the `Apple Silicon HUD` (`Watts` split and `Memory Bandwidth` header/value).
+- **Main window & footer**: Added tail truncation to `BottomFooterView` row labels so narrow values never clip across lines, and raised main window minimum size to `820×440` so toolbar controls never overflow.
+- **Sparkle 2**: Switched runtime loader to `NSBundle::bundleWithPath().load()` with `SUFeedURL`/`SUPublicEDKey` validation.
+- **Regression tests**: Added Phase 4 multi-window layout and resize invariant verification to the headless AppKit UI fuzzer across all 6 windows and size presets.
+
 ## [0.1.0] - 2026-12-21
 
 ### Highlights

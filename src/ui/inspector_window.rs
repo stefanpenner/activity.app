@@ -1,5 +1,9 @@
 //! Multi-instance live-updating Process Inspector matching macOS Activity Monitor's
 //! `ProcessInspector.nib` (Header + Memory / Statistics / Open Files & Ports + Sample / Quit).
+//!
+//! Uses deterministic `layout` / `resizeSubviewsWithOldSize:` container views rather than
+//! incremental `autoresizingMask` deltas so margins never drift or overlap across any
+//! resize sequence (min, narrow, tall, fullscreen, or shrink-then-grow).
 
 use crate::format::*;
 use crate::model::{ProcessRow, SystemSnapshot};
@@ -10,34 +14,346 @@ use crate::ui::graphs::{GraphData, GraphView};
 use crate::ui::table_policy::contains_ascii_icase;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::sel;
+use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSFont,
-    NSFontWeightSemibold, NSImage, NSImageView, NSPanel, NSScrollView, NSSearchField, NSTabView,
-    NSTabViewItem, NSTextAlignment, NSTextField, NSTextView, NSView, NSWindowStyleMask,
+    NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSFocusRingType, NSFont,
+    NSFontWeightSemibold, NSImage, NSImageView, NSLineBreakMode, NSPanel, NSScrollView,
+    NSSearchField, NSTabView, NSTabViewItem, NSTextAlignment, NSTextField, NSTextView, NSView,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2_foundation::{MainThreadMarker, NSRect, NSSize, NSString};
+use std::cell::RefCell;
 
-fn kv_pair(
-    mtm: MainThreadMarker,
-    parent: &NSView,
-    y: f64,
-    label: &str,
-) -> Retained<NSTextField> {
-    let kl = NSTextField::labelWithString(&NSString::from_str(label), mtm);
-    kl.setFrame(CGRect::new(CGPoint::new(12.0, y), CGSize::new(170.0, 17.0)));
-    kl.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-    kl.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    kl.setAlignment(NSTextAlignment::Right);
-    parent.addSubview(&kl);
+fn configure_single_line_label(lbl: &NSTextField, mode: NSLineBreakMode) {
+    lbl.setUsesSingleLineMode(true);
+    lbl.setLineBreakMode(mode);
+    lbl.setFocusRingType(NSFocusRingType::None);
+}
 
-    let vl = NSTextField::labelWithString(&NSString::from_str(NO_VALUE), mtm);
-    vl.setFrame(CGRect::new(CGPoint::new(190.0, y), CGSize::new(220.0, 17.0)));
-    vl.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(12.0, 0.0)));
-    vl.setSelectable(true);
-    parent.addSubview(&vl);
-    vl
+// ---------------------------------------------------------------------------
+// Deterministic top-anchored key/value grid for Memory & Statistics tabs
+// ---------------------------------------------------------------------------
+
+struct InspectorKvGridIvars {
+    rows: RefCell<Vec<(Retained<NSTextField>, Retained<NSTextField>)>>,
+    row_step: f64,
+    top_pad: f64,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = InspectorKvGridIvars]
+    struct InspectorKvGridView;
+
+    impl InspectorKvGridView {
+        #[unsafe(method(layout))]
+        fn layout_view(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.apply_layout();
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, _old: NSSize) {
+            self.apply_layout();
+        }
+    }
+);
+
+impl InspectorKvGridView {
+    fn new(mtm: MainThreadMarker, frame: NSRect, row_step: f64, top_pad: f64) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(InspectorKvGridIvars {
+            rows: RefCell::new(Vec::new()),
+            row_step,
+            top_pad,
+        });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setAutoresizesSubviews(false);
+        v.setClipsToBounds(true);
+        v
+    }
+
+    fn add_row(&self, mtm: MainThreadMarker, label: &str) -> Retained<NSTextField> {
+        let kl = NSTextField::labelWithString(&NSString::from_str(label), mtm);
+        kl.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        kl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        kl.setAlignment(NSTextAlignment::Right);
+        configure_single_line_label(&kl, NSLineBreakMode::ByTruncatingTail);
+        self.addSubview(&kl);
+
+        let vl = NSTextField::labelWithString(&NSString::from_str(NO_VALUE), mtm);
+        vl.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(12.0, 0.0)));
+        vl.setSelectable(true);
+        configure_single_line_label(&vl, NSLineBreakMode::ByTruncatingTail);
+        self.addSubview(&vl);
+
+        self.ivars().rows.borrow_mut().push((kl, vl.clone()));
+        vl
+    }
+
+    fn apply_layout(&self) {
+        let b = self.bounds();
+        let pad_l = 12.0;
+        let pad_r = 12.0;
+        let key_w = 172.0;
+        let val_x = pad_l + key_w + 8.0;
+        let val_w = (b.size.width - val_x - pad_r).max(80.0);
+        let row_h = 17.0;
+        let step = self.ivars().row_step;
+        let mut y = b.size.height - self.ivars().top_pad - row_h;
+
+        for (k, v) in self.ivars().rows.borrow().iter() {
+            k.setFrame(CGRect::new(CGPoint::new(pad_l, y), CGSize::new(key_w, row_h)));
+            v.setFrame(CGRect::new(CGPoint::new(val_x, y), CGSize::new(val_w, row_h)));
+            y -= step;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic layout for Open Files and Ports tab
+// ---------------------------------------------------------------------------
+
+struct InspectorFdsViewIvars {
+    filter: RefCell<Option<Retained<NSSearchField>>>,
+    copy_btn: RefCell<Option<Retained<NSButton>>>,
+    ref_btn: RefCell<Option<Retained<NSButton>>>,
+    scroll: RefCell<Option<Retained<NSScrollView>>>,
+    text_view: RefCell<Option<Retained<NSTextView>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = InspectorFdsViewIvars]
+    struct InspectorFdsView;
+
+    impl InspectorFdsView {
+        #[unsafe(method(layout))]
+        fn layout_view(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.apply_layout();
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, _old: NSSize) {
+            self.apply_layout();
+        }
+    }
+);
+
+impl InspectorFdsView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(InspectorFdsViewIvars {
+            filter: RefCell::new(None),
+            copy_btn: RefCell::new(None),
+            ref_btn: RefCell::new(None),
+            scroll: RefCell::new(None),
+            text_view: RefCell::new(None),
+        });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setAutoresizesSubviews(false);
+        v.setClipsToBounds(true);
+        v
+    }
+
+    fn apply_layout(&self) {
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+        let pad = 6.0;
+        let gap = 6.0;
+        let ref_w = 68.0;
+        let copy_w = 58.0;
+        let bar_h = 24.0;
+        let bar_y = (h - pad - bar_h).max(0.0);
+
+        let ref_x = (w - pad - ref_w).max(pad);
+        let copy_x = (ref_x - gap - copy_w).max(pad);
+        let filter_w = (copy_x - gap - pad).max(80.0);
+
+        if let Some(ref f) = *self.ivars().filter.borrow() {
+            f.setFrame(CGRect::new(
+                CGPoint::new(pad, bar_y + 1.0),
+                CGSize::new(filter_w, 22.0),
+            ));
+        }
+        if let Some(ref c) = *self.ivars().copy_btn.borrow() {
+            c.setFrame(CGRect::new(
+                CGPoint::new(copy_x, bar_y),
+                CGSize::new(copy_w, bar_h),
+            ));
+        }
+        if let Some(ref r) = *self.ivars().ref_btn.borrow() {
+            r.setFrame(CGRect::new(
+                CGPoint::new(ref_x, bar_y),
+                CGSize::new(ref_w, bar_h),
+            ));
+        }
+        let scroll_h = (bar_y - 6.0).max(40.0);
+        if let Some(ref s) = *self.ivars().scroll.borrow() {
+            s.setFrame(CGRect::new(
+                CGPoint::new(pad, pad),
+                CGSize::new((w - pad * 2.0).max(80.0), (scroll_h - pad).max(40.0)),
+            ));
+            let content_w = s.contentSize().width.max(80.0);
+            if let Some(ref tv) = *self.ivars().text_view.borrow() {
+                let mut tf = tv.frame();
+                if (tf.size.width - content_w).abs() > 0.5 {
+                    tf.size.width = content_w;
+                    tv.setFrame(tf);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Inspector Root View (Header + NSTabView + Footer)
+// ---------------------------------------------------------------------------
+
+struct InspectorRootViews {
+    icon_view: Retained<NSImageView>,
+    title_lbl: Retained<NSTextField>,
+    cpu_sparkline: Retained<GraphView>,
+    parent_key: Retained<NSTextField>,
+    parent_btn: Retained<NSButton>,
+    pgid_key: Retained<NSTextField>,
+    pgid_val: Retained<NSTextField>,
+    user_key: Retained<NSTextField>,
+    user_val: Retained<NSTextField>,
+    path_key: Retained<NSTextField>,
+    path_val: Retained<NSTextField>,
+    #[allow(dead_code)]
+    tabs: Retained<NSTabView>,
+    sample_btn: Retained<NSButton>,
+    finder_btn: Retained<NSButton>,
+    quit_btn: Retained<NSButton>,
+}
+
+struct InspectorRootIvars {
+    views: RefCell<Option<InspectorRootViews>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = InspectorRootIvars]
+    struct InspectorRootView;
+
+    impl InspectorRootView {
+        #[unsafe(method(layout))]
+        fn layout_view(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.apply_layout();
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, _old: NSSize) {
+            self.apply_layout();
+        }
+    }
+);
+
+impl InspectorRootView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(InspectorRootIvars {
+            views: RefCell::new(None),
+        });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setAutoresizesSubviews(false);
+        v
+    }
+
+    fn apply_layout(&self) {
+        let borrow = self.ivars().views.borrow();
+        let Some(ref v) = *borrow else { return };
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+
+        // Header top row: icon (left) + title (middle) + CPU sparkline (right)
+        let spark_w = 112.0;
+        let spark_h = 34.0;
+        let spark_x = (w - 14.0 - spark_w).max(200.0);
+        v.icon_view.setFrame(CGRect::new(
+            CGPoint::new(16.0, h - 52.0),
+            CGSize::new(36.0, 36.0),
+        ));
+        v.cpu_sparkline.setFrame(CGRect::new(
+            CGPoint::new(spark_x, h - 50.0),
+            CGSize::new(spark_w, spark_h),
+        ));
+        let title_x = 60.0;
+        let title_w = (spark_x - title_x - 10.0).max(80.0);
+        v.title_lbl.setFrame(CGRect::new(
+            CGPoint::new(title_x, h - 42.0),
+            CGSize::new(title_w, 20.0),
+        ));
+
+        // Header metadata rows (y = h - 76, h - 96, h - 116, h - 136)
+        let key_x = 14.0;
+        let key_w = 112.0;
+        let val_x = 132.0;
+        let val_w = (w - val_x - 16.0).max(100.0);
+
+        v.parent_key.setFrame(CGRect::new(
+            CGPoint::new(key_x, h - 76.0),
+            CGSize::new(key_w, 16.0),
+        ));
+        v.parent_btn.setFrame(CGRect::new(
+            CGPoint::new(val_x, h - 77.0),
+            CGSize::new(val_w, 18.0),
+        ));
+        v.pgid_key.setFrame(CGRect::new(
+            CGPoint::new(key_x, h - 96.0),
+            CGSize::new(key_w, 16.0),
+        ));
+        v.pgid_val.setFrame(CGRect::new(
+            CGPoint::new(val_x, h - 96.0),
+            CGSize::new(val_w, 16.0),
+        ));
+        v.user_key.setFrame(CGRect::new(
+            CGPoint::new(key_x, h - 116.0),
+            CGSize::new(key_w, 16.0),
+        ));
+        v.user_val.setFrame(CGRect::new(
+            CGPoint::new(val_x, h - 116.0),
+            CGSize::new(val_w, 16.0),
+        ));
+        v.path_key.setFrame(CGRect::new(
+            CGPoint::new(key_x, h - 136.0),
+            CGSize::new(key_w, 16.0),
+        ));
+        v.path_val.setFrame(CGRect::new(
+            CGPoint::new(val_x, h - 136.0),
+            CGSize::new(val_w, 16.0),
+        ));
+
+        // TabView strictly below header (10pt gap below path_val at h - 136) and above footer (48pt)
+        let tab_bottom = 48.0;
+        let tab_top = h - 146.0;
+        let tab_h = (tab_top - tab_bottom).max(120.0);
+        v.tabs.setFrame(CGRect::new(
+            CGPoint::new(12.0, tab_bottom),
+            CGSize::new((w - 24.0).max(200.0), tab_h),
+        ));
+
+        // Footer buttons
+        v.sample_btn.setFrame(CGRect::new(
+            CGPoint::new(14.0, 12.0),
+            CGSize::new(86.0, 28.0),
+        ));
+        v.finder_btn.setFrame(CGRect::new(
+            CGPoint::new(108.0, 12.0),
+            CGSize::new(118.0, 28.0),
+        ));
+        v.quit_btn.setFrame(CGRect::new(
+            CGPoint::new((w - 98.0).max(236.0), 12.0),
+            CGSize::new(84.0, 28.0),
+        ));
+    }
 }
 
 pub struct InspectorWindow {
@@ -45,6 +361,8 @@ pub struct InspectorWindow {
     pub target: ActionTarget,
     pub parent_pid: i32,
     pub panel: Retained<NSPanel>,
+    #[allow(dead_code)]
+    tabs: Retained<NSTabView>,
     title_lbl: Retained<NSTextField>,
     parent_btn: Retained<NSButton>,
     pgid_lbl: Retained<NSTextField>,
@@ -94,8 +412,8 @@ impl InspectorWindow {
         window_tag: isize,
     ) -> Self {
         let target = ActionTarget::capture_from_row(row);
-        let w = 440.0;
-        let h = 480.0;
+        let w = 520.0;
+        let h = 520.0;
         let offset = ((window_tag % 8) as f64) * 24.0;
         let rect = CGRect::new(
             CGPoint::new(260.0 + offset, 180.0 - offset),
@@ -113,38 +431,35 @@ impl InspectorWindow {
             false,
         );
         panel.setTitle(&NSString::from_str(&format!("{} ({})", row.name, row.pid)));
+        panel.setContentMinSize(CGSize::new(480.0, 500.0));
         unsafe { panel.setReleasedWhenClosed(false) };
 
-        let root = NSView::initWithFrame(mtm.alloc(), CGRect::new(CGPoint::ZERO, rect.size));
+        let root = InspectorRootView::new(mtm, CGRect::new(CGPoint::ZERO, rect.size));
 
         // --- Header ---
         let icon_view = NSImageView::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(16.0, h - 54.0), CGSize::new(36.0, 36.0)),
+            CGRect::new(CGPoint::new(16.0, h - 52.0), CGSize::new(36.0, 36.0)),
         );
         if let Some(img) = icon {
             icon_view.setImage(Some(img));
         }
-        icon_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         root.addSubview(&icon_view);
 
         let title_lbl = NSTextField::labelWithString(
             &NSString::from_str(&format!("{} ({})", row.name, row.pid)),
             mtm,
         );
-        title_lbl.setFrame(CGRect::new(CGPoint::new(62.0, h - 38.0), CGSize::new(w - 196.0, 20.0)));
         title_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(14.0, unsafe {
             NSFontWeightSemibold
         })));
-        title_lbl.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
+        configure_single_line_label(&title_lbl, NSLineBreakMode::ByTruncatingTail);
         root.addSubview(&title_lbl);
 
         // Live per-process Retina CPU % sparkline in header right
         let cpu_sparkline = GraphView::new(
             mtm,
-            CGRect::new(CGPoint::new(w - 126.0, h - 54.0), CGSize::new(112.0, 34.0)),
+            CGRect::new(CGPoint::new(w - 126.0, h - 50.0), CGSize::new(112.0, 34.0)),
             GraphData::SingleArea {
                 values: Vec::new(),
                 fixed_max: None,
@@ -154,19 +469,15 @@ impl InspectorWindow {
             },
             true,
         );
-        cpu_sparkline.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
         root.addSubview(&cpu_sparkline);
 
         // Parent Process clickable link
-        let pl = NSTextField::labelWithString(&NSString::from_str("Parent Process:"), mtm);
-        pl.setFrame(CGRect::new(CGPoint::new(14.0, h - 78.0), CGSize::new(112.0, 16.0)));
-        pl.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-        pl.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        pl.setAlignment(NSTextAlignment::Right);
-        pl.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
-        root.addSubview(&pl);
+        let parent_key = NSTextField::labelWithString(&NSString::from_str("Parent Process:"), mtm);
+        parent_key.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        parent_key.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        parent_key.setAlignment(NSTextAlignment::Right);
+        configure_single_line_label(&parent_key, NSLineBreakMode::ByTruncatingTail);
+        root.addSubview(&parent_key);
 
         let parent_title = match parent_name {
             Some(pn) => format!("{pn} ({})", row.ppid),
@@ -181,106 +492,113 @@ impl InspectorWindow {
             )
         };
         parent_btn.setBordered(false);
+        parent_btn.setFocusRingType(NSFocusRingType::None);
+        parent_btn.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         parent_btn.setTag(window_tag);
-        parent_btn.setFrame(CGRect::new(CGPoint::new(132.0, h - 80.0), CGSize::new(280.0, 18.0)));
         parent_btn.setAlignment(NSTextAlignment::Left);
         parent_btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-        parent_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         root.addSubview(&parent_btn);
 
-        let mk_hdr = |y: f64, key: &str, val: &str| {
+        let mk_hdr = |key: &str, val: &str, trunc: NSLineBreakMode| {
             let k = NSTextField::labelWithString(&NSString::from_str(key), mtm);
-            k.setFrame(CGRect::new(CGPoint::new(14.0, y), CGSize::new(112.0, 16.0)));
             k.setFont(Some(&NSFont::systemFontOfSize(11.5)));
             k.setTextColor(Some(&NSColor::secondaryLabelColor()));
             k.setAlignment(NSTextAlignment::Right);
-            k.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+            configure_single_line_label(&k, NSLineBreakMode::ByTruncatingTail);
             root.addSubview(&k);
 
             let v = NSTextField::labelWithString(&NSString::from_str(val), mtm);
-            v.setFrame(CGRect::new(CGPoint::new(132.0, y), CGSize::new(w - 150.0, 16.0)));
             v.setFont(Some(&NSFont::systemFontOfSize(11.5)));
             v.setSelectable(true);
-            v.setAutoresizingMask(
-                NSAutoresizingMaskOptions::ViewWidthSizable
-                    | NSAutoresizingMaskOptions::ViewMinYMargin,
-            );
+            configure_single_line_label(&v, trunc);
             root.addSubview(&v);
-            v
+            (k, v)
         };
 
-        let pgid_lbl = mk_hdr(h - 98.0, "Process Group:", &format!("{}", row.pgid));
-        let user_lbl = mk_hdr(h - 118.0, "User:", &format!("{} ({})", row.user, row.uid));
-        let path_lbl = mk_hdr(
-            h - 138.0,
-            "Executable Path:",
-            row.exe_path.as_deref().unwrap_or(NO_VALUE),
+        let (pgid_key, pgid_lbl) = mk_hdr(
+            "Process Group:",
+            &format!("{}", row.pgid),
+            NSLineBreakMode::ByTruncatingTail,
         );
+        let (user_key, user_lbl) = mk_hdr(
+            "User:",
+            &format!("{} ({})", row.user, row.uid),
+            NSLineBreakMode::ByTruncatingTail,
+        );
+        let exe_text = row.exe_path.as_deref().unwrap_or(NO_VALUE);
+        let (path_key, path_lbl) = mk_hdr(
+            "Executable Path:",
+            exe_text,
+            NSLineBreakMode::ByTruncatingMiddle,
+        );
+        if let Some(ref full_path) = row.exe_path {
+            path_lbl.setToolTip(Some(&NSString::from_str(full_path)));
+        }
 
         // --- 3-Tab View ---
         let tabs = NSTabView::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(12.0, 48.0), CGSize::new(w - 24.0, h - 196.0)),
+            CGRect::new(CGPoint::new(12.0, 48.0), CGSize::new(w - 24.0, h - 194.0)),
         );
-        tabs.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
+        tabs.setClipsToBounds(true);
 
-        // Tab 1: Memory
-        let mem_v = NSView::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::ZERO, CGSize::new(w - 36.0, 240.0)),
+        // Tab 1: Memory (8 rows, top-anchored)
+        let mem_v = InspectorKvGridView::new(
+            mtm,
+            CGRect::new(CGPoint::ZERO, CGSize::new(w - 44.0, 280.0)),
+            24.0,
+            14.0,
         );
-        let m_phys = kv_pair(mtm, &mem_v, 206.0, "Memory (Phys Footprint):");
-        let m_real = kv_pair(mtm, &mem_v, 182.0, "Real Memory Size:");
-        let m_virt = kv_pair(mtm, &mem_v, 158.0, "Virtual Memory Size:");
-        let m_wired = kv_pair(mtm, &mem_v, 134.0, "Wired Memory:");
-        let m_peak = kv_pair(mtm, &mem_v, 110.0, "Peak Memory:");
-        let m_neural = kv_pair(mtm, &mem_v, 86.0, "Neural Footprint:");
-        let m_faults = kv_pair(mtm, &mem_v, 62.0, "Faults:");
-        let m_pageins = kv_pair(mtm, &mem_v, 38.0, "Page Ins:");
+        let m_phys = mem_v.add_row(mtm, "Memory (Phys Footprint):");
+        let m_real = mem_v.add_row(mtm, "Real Memory Size:");
+        let m_virt = mem_v.add_row(mtm, "Virtual Memory Size:");
+        let m_wired = mem_v.add_row(mtm, "Wired Memory:");
+        let m_peak = mem_v.add_row(mtm, "Peak Memory:");
+        let m_neural = mem_v.add_row(mtm, "Neural Footprint:");
+        let m_faults = mem_v.add_row(mtm, "Faults:");
+        let m_pageins = mem_v.add_row(mtm, "Page Ins:");
+        mem_v.apply_layout();
         let tab_mem = unsafe { NSTabViewItem::initWithIdentifier(mtm.alloc(), None) };
         tab_mem.setLabel(&NSString::from_str("Memory"));
         tab_mem.setView(Some(&mem_v));
         tabs.addTabViewItem(&tab_mem);
 
-        // Tab 2: Statistics
-        let stat_v = NSView::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::ZERO, CGSize::new(w - 36.0, 240.0)),
+        // Tab 2: Statistics (12 rows, top-anchored, fits comfortably at min height 500pt)
+        let stat_v = InspectorKvGridView::new(
+            mtm,
+            CGRect::new(CGPoint::ZERO, CGSize::new(w - 44.0, 280.0)),
+            20.0,
+            12.0,
         );
-        let s_cpu = kv_pair(mtm, &stat_v, 219.0, "% CPU:");
-        let s_cputime = kv_pair(mtm, &stat_v, 200.0, "CPU Time:");
-        let s_threads = kv_pair(mtm, &stat_v, 181.0, "Threads:");
-        let s_ports = kv_pair(mtm, &stat_v, 162.0, "Open Files (FD Table):");
-        let s_wakeups = kv_pair(mtm, &stat_v, 143.0, "Idle Wake Ups/sec:");
-        let s_csw = kv_pair(mtm, &stat_v, 124.0, "Context Switches:");
-        let s_mach_sys = kv_pair(mtm, &stat_v, 105.0, "Mach System Calls:");
-        let s_unix_sys = kv_pair(mtm, &stat_v, 86.0, "Unix System Calls:");
-        let s_msgs = kv_pair(mtm, &stat_v, 67.0, "Mach Msgs Sent/Rcvd:");
-        let s_disk = kv_pair(mtm, &stat_v, 48.0, "Disk Read / Written:");
-        let s_gpu = kv_pair(mtm, &stat_v, 29.0, "GPU % / Time:");
-        let s_assert = kv_pair(mtm, &stat_v, 10.0, "Power Assertions:");
+        let s_cpu = stat_v.add_row(mtm, "% CPU:");
+        let s_cputime = stat_v.add_row(mtm, "CPU Time:");
+        let s_threads = stat_v.add_row(mtm, "Threads:");
+        let s_ports = stat_v.add_row(mtm, "Open Files (FD Table):");
+        let s_wakeups = stat_v.add_row(mtm, "Idle Wake Ups/sec:");
+        let s_csw = stat_v.add_row(mtm, "Context Switches:");
+        let s_mach_sys = stat_v.add_row(mtm, "Mach System Calls:");
+        let s_unix_sys = stat_v.add_row(mtm, "Unix System Calls:");
+        let s_msgs = stat_v.add_row(mtm, "Mach Msgs Sent/Rcvd:");
+        let s_disk = stat_v.add_row(mtm, "Disk Read / Written:");
+        let s_gpu = stat_v.add_row(mtm, "GPU % / Time:");
+        let s_assert = stat_v.add_row(mtm, "Power Assertions:");
+        stat_v.apply_layout();
         let tab_stat = unsafe { NSTabViewItem::initWithIdentifier(mtm.alloc(), None) };
         tab_stat.setLabel(&NSString::from_str("Statistics"));
         tab_stat.setView(Some(&stat_v));
         tabs.addTabViewItem(&tab_stat);
 
-        // Tab 3: Open Files and Ports (with live filter box + Copy & Refresh buttons!)
-        let fds_container = NSView::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::ZERO, CGSize::new(w - 36.0, 240.0)),
+        // Tab 3: Open Files and Ports (deterministic top toolbar + resizable scroll/text view)
+        let fds_container = InspectorFdsView::new(
+            mtm,
+            CGRect::new(CGPoint::ZERO, CGSize::new(w - 44.0, 280.0)),
         );
         let fds_filter = NSSearchField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(4.0, 212.0), CGSize::new(w - 178.0, 22.0)),
+            CGRect::new(CGPoint::new(6.0, 250.0), CGSize::new(260.0, 22.0)),
         );
         fds_filter.setPlaceholderString(Some(&NSString::from_str("Filter open files & ports…")));
         fds_filter.setTag(window_tag);
-        fds_filter.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
         unsafe {
             fds_filter.setTarget(Some(action_owner));
             fds_filter.setAction(Some(sel!(inspectorFilterFds:)));
@@ -297,10 +615,6 @@ impl InspectorWindow {
         };
         fds_copy_btn.setBezelStyle(NSBezelStyle::Push);
         fds_copy_btn.setTag(window_tag);
-        fds_copy_btn.setFrame(CGRect::new(CGPoint::new(w - 168.0, 210.0), CGSize::new(58.0, 24.0)));
-        fds_copy_btn.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
         fds_container.addSubview(&fds_copy_btn);
 
         let fds_ref_btn = unsafe {
@@ -313,31 +627,30 @@ impl InspectorWindow {
         };
         fds_ref_btn.setBezelStyle(NSBezelStyle::Push);
         fds_ref_btn.setTag(window_tag);
-        fds_ref_btn.setFrame(CGRect::new(CGPoint::new(w - 106.0, 210.0), CGSize::new(66.0, 24.0)));
-        fds_ref_btn.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
         fds_container.addSubview(&fds_ref_btn);
 
         let fds_scroll = NSScrollView::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w - 36.0, 206.0)),
+            CGRect::new(CGPoint::new(6.0, 6.0), CGSize::new(w - 56.0, 238.0)),
         );
         fds_scroll.setHasVerticalScroller(true);
         fds_scroll.setHasHorizontalScroller(true);
-        fds_scroll.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
         let fds_view = NSTextView::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::ZERO, CGSize::new(w - 40.0, 206.0)),
+            CGRect::new(CGPoint::ZERO, CGSize::new(w - 60.0, 238.0)),
         );
         fds_view.setEditable(false);
         fds_view.setSelectable(true);
         fds_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(10.5, 0.0)));
         fds_scroll.setDocumentView(Some(&fds_view));
         fds_container.addSubview(&fds_scroll);
+
+        *fds_container.ivars().filter.borrow_mut() = Some(fds_filter.clone());
+        *fds_container.ivars().copy_btn.borrow_mut() = Some(fds_copy_btn);
+        *fds_container.ivars().ref_btn.borrow_mut() = Some(fds_ref_btn);
+        *fds_container.ivars().scroll.borrow_mut() = Some(fds_scroll);
+        *fds_container.ivars().text_view.borrow_mut() = Some(fds_view.clone());
+        fds_container.apply_layout();
 
         let tab_fds = unsafe { NSTabViewItem::initWithIdentifier(mtm.alloc(), None) };
         tab_fds.setLabel(&NSString::from_str("Open Files and Ports"));
@@ -357,7 +670,6 @@ impl InspectorWindow {
         };
         sample_btn.setBezelStyle(NSBezelStyle::Push);
         sample_btn.setTag(window_tag);
-        sample_btn.setFrame(CGRect::new(CGPoint::new(14.0, 12.0), CGSize::new(86.0, 28.0)));
         root.addSubview(&sample_btn);
 
         let finder_btn = unsafe {
@@ -370,7 +682,6 @@ impl InspectorWindow {
         };
         finder_btn.setBezelStyle(NSBezelStyle::Push);
         finder_btn.setTag(window_tag);
-        finder_btn.setFrame(CGRect::new(CGPoint::new(108.0, 12.0), CGSize::new(118.0, 28.0)));
         root.addSubview(&finder_btn);
 
         let quit_btn = unsafe {
@@ -383,18 +694,38 @@ impl InspectorWindow {
         };
         quit_btn.setBezelStyle(NSBezelStyle::Push);
         quit_btn.setTag(window_tag);
-        quit_btn.setFrame(CGRect::new(CGPoint::new(w - 98.0, 12.0), CGSize::new(84.0, 28.0)));
-        quit_btn.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
         root.addSubview(&quit_btn);
+
+        *root.ivars().views.borrow_mut() = Some(InspectorRootViews {
+            icon_view,
+            title_lbl: title_lbl.clone(),
+            cpu_sparkline: cpu_sparkline.clone(),
+            parent_key,
+            parent_btn: parent_btn.clone(),
+            pgid_key,
+            pgid_val: pgid_lbl.clone(),
+            user_key,
+            user_val: user_lbl.clone(),
+            path_key,
+            path_val: path_lbl.clone(),
+            tabs: tabs.clone(),
+            sample_btn,
+            finder_btn,
+            quit_btn,
+        });
+        root.apply_layout();
 
         panel.setContentView(Some(&root));
         panel.makeKeyAndOrderFront(None);
+        // Prevent AppKit from drawing a focus ring box around the Parent Process link on open.
+        let _ = panel.makeFirstResponder(None);
 
         let mut insp = Self {
             key: row.key,
             target,
             parent_pid: row.ppid,
             panel,
+            tabs,
             title_lbl,
             parent_btn,
             pgid_lbl,
@@ -430,6 +761,16 @@ impl InspectorWindow {
         insp.apply_row(row);
         insp.refresh_fds(row.pid, row.exe_path.as_deref());
         insp
+    }
+
+    #[cfg(feature = "ui-fuzzer")]
+    pub fn select_tab_for_test(&self, idx: isize) {
+        self.tabs.selectTabViewItemAtIndex(idx);
+    }
+
+    #[cfg(feature = "ui-fuzzer")]
+    pub fn tabs_view_for_test(&self) -> Retained<NSTabView> {
+        self.tabs.clone()
     }
 
     pub fn update_from_snapshot(&mut self, snap: &SystemSnapshot) {

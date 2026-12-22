@@ -16,12 +16,12 @@ use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSButton, NSFont, NSModalResponseOK,
-    NSPanel, NSPopUpButton, NSRunningApplication, NSSavePanel, NSScrollView, NSTextView, NSView,
-    NSWindow, NSWindowStyleMask, NSWorkspace,
+    NSBackingStoreType, NSBezelStyle, NSButton, NSFont, NSModalResponseOK, NSPanel, NSPopUpButton,
+    NSRunningApplication, NSSavePanel, NSScrollView, NSTextView, NSView, NSWindow,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSString, NSURL};
+use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSRect, NSSize, NSString, NSURL};
 use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
@@ -383,6 +383,85 @@ fn spawn_sample_into_textview(
     });
 }
 
+struct SampleViewerRootIvars {
+    scroll: RefCell<Option<Retained<NSScrollView>>>,
+    text_view: RefCell<Option<Retained<NSTextView>>>,
+    refresh_btn: RefCell<Option<Retained<NSButton>>>,
+    copy_btn: RefCell<Option<Retained<NSButton>>>,
+    save_btn: RefCell<Option<Retained<NSButton>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SampleViewerRootIvars]
+    struct SampleViewerRootView;
+
+    impl SampleViewerRootView {
+        #[unsafe(method(layout))]
+        fn layout_view(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.apply_layout();
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, _old: NSSize) {
+            self.apply_layout();
+        }
+    }
+);
+
+impl SampleViewerRootView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(SampleViewerRootIvars {
+            scroll: RefCell::new(None),
+            text_view: RefCell::new(None),
+            refresh_btn: RefCell::new(None),
+            copy_btn: RefCell::new(None),
+            save_btn: RefCell::new(None),
+        });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setAutoresizesSubviews(false);
+        v
+    }
+
+    fn apply_layout(&self) {
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+        let footer_h = 44.0;
+        if let Some(ref s) = *self.ivars().scroll.borrow() {
+            s.setFrame(CGRect::new(
+                CGPoint::new(0.0, footer_h),
+                CGSize::new(w.max(120.0), (h - footer_h).max(80.0)),
+            ));
+            let cw = s.contentSize().width.max(120.0);
+            if let Some(ref tv) = *self.ivars().text_view.borrow() {
+                let mut tf = tv.frame();
+                if (tf.size.width - cw).abs() > 0.5 {
+                    tf.size.width = cw;
+                    tv.setFrame(tf);
+                }
+            }
+        }
+        if let Some(ref rb) = *self.ivars().refresh_btn.borrow() {
+            rb.setFrame(CGRect::new(CGPoint::new(12.0, 8.0), CGSize::new(88.0, 28.0)));
+        }
+        if let Some(ref cb) = *self.ivars().copy_btn.borrow() {
+            cb.setFrame(CGRect::new(
+                CGPoint::new((w - 196.0).max(112.0), 8.0),
+                CGSize::new(84.0, 28.0),
+            ));
+        }
+        if let Some(ref sb) = *self.ivars().save_btn.borrow() {
+            sb.setFrame(CGRect::new(
+                CGPoint::new((w - 104.0).max(204.0), 8.0),
+                CGSize::new(92.0, 28.0),
+            ));
+        }
+    }
+}
+
 pub struct SampleViewerWindow {
     pub panel: Retained<NSPanel>,
     _handler: Retained<SampleViewerHandler>,
@@ -406,9 +485,10 @@ pub fn open_sample_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> Sa
         false,
     );
     panel.setTitle(&NSString::from_str(&format!("Sample of {name} ({pid})")));
+    panel.setContentMinSize(CGSize::new(360.0, 240.0));
     unsafe { panel.setReleasedWhenClosed(false) };
 
-    let root = NSView::initWithFrame(mtm.alloc(), CGRect::new(CGPoint::ZERO, rect.size));
+    let root = SampleViewerRootView::new(mtm, CGRect::new(CGPoint::ZERO, rect.size));
 
     let footer_h = 44.0;
     let scroll = NSScrollView::initWithFrame(
@@ -417,9 +497,6 @@ pub fn open_sample_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> Sa
     );
     scroll.setHasVerticalScroller(true);
     scroll.setHasHorizontalScroller(true);
-    scroll.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
 
     let text_view = NSTextView::initWithFrame(
         mtm.alloc(),
@@ -445,7 +522,7 @@ pub fn open_sample_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> Sa
     );
     let h_obj: &objc2::runtime::AnyObject = handler.as_ref();
 
-    let mk_btn = |x: f64, bw: f64, title: &str, act: objc2::runtime::Sel, pin_right: bool| {
+    let mk_btn = |title: &str, act: objc2::runtime::Sel| {
         let b = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str(title),
@@ -455,15 +532,19 @@ pub fn open_sample_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> Sa
             )
         };
         b.setBezelStyle(NSBezelStyle::Push);
-        b.setFrame(CGRect::new(CGPoint::new(x, 8.0), CGSize::new(bw, 28.0)));
-        if pin_right {
-            b.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-        }
         root.addSubview(&b);
+        b
     };
-    mk_btn(12.0, 88.0, "Refresh", sel!(refreshSample:), false);
-    mk_btn(w - 196.0, 84.0, "Copy", sel!(copySample:), true);
-    mk_btn(w - 104.0, 92.0, "Save…", sel!(saveSample:), true);
+    let refresh_btn = mk_btn("Refresh", sel!(refreshSample:));
+    let copy_btn = mk_btn("Copy", sel!(copySample:));
+    let save_btn = mk_btn("Save…", sel!(saveSample:));
+
+    *root.ivars().scroll.borrow_mut() = Some(scroll);
+    *root.ivars().text_view.borrow_mut() = Some(text_view.clone());
+    *root.ivars().refresh_btn.borrow_mut() = Some(refresh_btn);
+    *root.ivars().copy_btn.borrow_mut() = Some(copy_btn);
+    *root.ivars().save_btn.borrow_mut() = Some(save_btn);
+    root.apply_layout();
 
     panel.setContentView(Some(&root));
     panel.makeKeyAndOrderFront(None);

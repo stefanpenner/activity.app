@@ -1738,11 +1738,239 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
     let drain_until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.05);
     rl.runUntilDate(&drain_until);
 
+    // -----------------------------------------------------------------------
+    // PHASE 4: EXHAUSTIVE MULTI-WINDOW LAYOUT & RESIZE INVARIANT VERIFIER
+    // Opens EVERY window (Main, Process Inspector across all 3 tabs with 190-char
+    // path, CPU Usage, CPU History, GPU History, Apple Silicon HUD, Sample Viewer),
+    // resizes through min / default / narrow / huge / shrink-then-grow sequences,
+    // and asserts ZERO sibling overlaps, ZERO out-of-bounds views, and top-anchored
+    // inspector grids at every size.
+    // -----------------------------------------------------------------------
+    wd.tick("phase4: multi-window layout & resize invariant suite");
+    verify_all_window_layouts(mtm);
+
     drop(wd);
     println!(
-        "UI_FUZZ_PASS: exhaustive matrix + {random_iters} random AppKit interactions + 15 live-sampler GCD cycles verified in {:.2}s (0 hangs, 0 panics, 0 invariant violations)",
+        "UI_FUZZ_PASS: exhaustive matrix + {random_iters} random AppKit interactions + 15 live-sampler GCD cycles + multi-window layout invariants verified in {:.2}s (0 hangs, 0 panics, 0 invariant violations)",
         start.elapsed().as_secs_f64()
     );
+}
+
+fn assert_container_layout_clean(container: &objc2_app_kit::NSView, ctx: &str) {
+    let bounds = container.bounds();
+    let subviews = container.subviews();
+    let n = subviews.count();
+    let mut visible: Vec<(usize, CGRect, String)> = Vec::new();
+    for i in 0..n {
+        let v = subviews.objectAtIndex(i);
+        if v.isHidden() {
+            continue;
+        }
+        let f = v.frame();
+        let cls = v.class().name().to_string_lossy().into_owned();
+        assert!(
+            f.size.width > 0.5 && f.size.height > 0.5,
+            "[{ctx}] subview #{i} ({cls}) collapsed to zero/negative size: {f:?} in bounds {bounds:?}"
+        );
+        assert!(
+            f.origin.x >= -1.0
+                && f.origin.y >= -1.0
+                && (f.origin.x + f.size.width) <= bounds.size.width + 1.0
+                && (f.origin.y + f.size.height) <= bounds.size.height + 1.0,
+            "[{ctx}] subview #{i} ({cls}) out of parent bounds! frame={f:?} bounds={bounds:?}"
+        );
+        visible.push((i, f, cls));
+    }
+    for a_idx in 0..visible.len() {
+        for b_idx in (a_idx + 1)..visible.len() {
+            let (ia, fa, ref ca) = visible[a_idx];
+            let (ib, fb, ref cb) = visible[b_idx];
+            let ox = (fa.origin.x + fa.size.width).min(fb.origin.x + fb.size.width)
+                - fa.origin.x.max(fb.origin.x);
+            let oy = (fa.origin.y + fa.size.height).min(fb.origin.y + fb.size.height)
+                - fa.origin.y.max(fb.origin.y);
+            assert!(
+                !(ox > 0.5 && oy > 0.5),
+                "[{ctx}] sibling overlap ({ox:.1}x{oy:.1}pt) between #{ia} ({ca} {fa:?}) and #{ib} ({cb} {fb:?}) in bounds {bounds:?}"
+            );
+        }
+    }
+}
+
+fn verify_all_window_layouts(mtm: MainThreadMarker) {
+    use objc2_app_kit::{NSView, NSWindow};
+
+    let ctrl = AppController::new_for_fuzz(mtm, false);
+    let mut rng = XorShift64(0x1A70_0777);
+    let snap = make_synthetic_snapshot(&mut rng, 40, 12, false);
+    ctrl.fuzz_apply_snapshot(mtm, Arc::clone(&snap));
+
+    // 1. Main Window across min / default / wide / back-to-min
+    if let Some(win) = ctrl.fuzz_window() {
+        for (sz_name, sz) in [
+            ("min", CGSize::new(820.0, 440.0)),
+            ("default", CGSize::new(1040.0, 660.0)),
+            ("large", CGSize::new(1600.0, 960.0)),
+            ("back-min", CGSize::new(820.0, 440.0)),
+        ] {
+            win.setContentSize(sz);
+            if let Some(cv) = win.contentView() {
+                cv.layoutSubtreeIfNeeded();
+                assert_container_layout_clean(&cv, &format!("MainWindow {sz_name} {sz:?}"));
+            }
+        }
+    }
+
+    // 2. Process Inspector with realistic long 190-char path across ALL sizes & ALL 3 tabs
+    let mut long_row = snap.process_rows()[0].clone();
+    long_row.name = Arc::from("Cyberpunk 2077");
+    long_row.exe_path = Some(Arc::from(
+        "/Users/demo/.bazel/mnt/6b552fdce913f7b3213ec502f820c0f0_1797916206754808000_11/darwin_arm64-fastbuild/bin/external/+local_apps_repo+local_apps/cyberpunk2077/Cyberpunk 2077.app/Contents/MacOS/Cyberpunk2077",
+    ));
+    let insp_rc = ctrl.fuzz_open_inspector_for_row(mtm, &long_row);
+    {
+        let insp = insp_rc.borrow();
+        let panel: &NSWindow = &insp.panel;
+        let tabs = insp.tabs_view_for_test();
+        let min_sz = panel.contentMinSize();
+        assert!(
+            min_sz.width >= 480.0 && min_sz.height >= 500.0,
+            "InspectorWindow must enforce contentMinSize >= 480x500, got {min_sz:?}"
+        );
+
+        for (sz_name, sz) in [
+            ("default", CGSize::new(520.0, 520.0)),
+            ("min", CGSize::new(480.0, 500.0)),
+            ("large", CGSize::new(1100.0, 720.0)),
+            ("wide-short", CGSize::new(900.0, 500.0)),
+            ("back-min", CGSize::new(480.0, 500.0)),
+        ] {
+            panel.setContentSize(sz);
+            for tab_idx in 0..3isize {
+                insp.select_tab_for_test(tab_idx);
+                if let Some(cv) = panel.contentView() {
+                    cv.layoutSubtreeIfNeeded();
+                    let ctx = format!("InspectorWindow {sz_name} {sz:?} tab={tab_idx}");
+                    assert_container_layout_clean(&cv, &ctx);
+
+                    // Verify NSTabView top stays strictly below the 146pt header zone
+                    let tf = tabs.frame();
+                    assert!(
+                        tf.origin.y + tf.size.height <= sz.height - 144.0,
+                        "[{ctx}] NSTabView crept into header! tabs={tf:?} h={}",
+                        sz.height
+                    );
+
+                    // Verify active tab's inner content view has zero overlaps and top-anchored rows
+                    if let Some(item) = tabs.selectedTabViewItem() {
+                        if let Some(tv) = item.view(mtm) {
+                            tv.layoutSubtreeIfNeeded();
+                            assert_container_layout_clean(&tv, &format!("{ctx} tab_content"));
+                            if tab_idx == 0 || tab_idx == 1 {
+                                let tb = tv.bounds();
+                                let first_sub = tv.subviews().objectAtIndex(0);
+                                let ff = first_sub.frame();
+                                assert!(
+                                    ff.origin.y + ff.size.height >= tb.size.height - 28.0,
+                                    "[{ctx}] KV row 0 is NOT top-anchored! row0={ff:?} tab_bounds={tb:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Auxiliary Monitors (CPU Usage, CPU History, GPU History, Apple Silicon HUD)
+    let topo = snap.topology.clone();
+    let monitors = ctrl.fuzz_show_all_monitors(mtm, &topo);
+    for (name, panel) in &monitors {
+        let win: &NSWindow = panel;
+        let min_sz = win.contentMinSize();
+        assert!(
+            min_sz.width >= 200.0 && min_sz.height >= 100.0,
+            "[{name}] must set contentMinSize, got {min_sz:?}"
+        );
+        if *name == "AppleSiliconHud" {
+            // Check inner contentView of NSGlassEffectView / NSVisualEffectView
+            if let Some(root_v) = win.contentView() {
+                root_v.layoutSubtreeIfNeeded();
+                let target_v: Retained<NSView> = unsafe {
+                    let has_cv: bool = msg_send![&*root_v, respondsToSelector: sel!(contentView)];
+                    if has_cv {
+                        let inner: Option<Retained<NSView>> = msg_send![&*root_v, contentView];
+                        inner.unwrap_or(root_v)
+                    } else {
+                        root_v
+                    }
+                };
+                assert!(
+                    target_v.subviews().count() >= 18,
+                    "[AppleSiliconHud] expected >= 18 HUD subviews inside contentView, got {}",
+                    target_v.subviews().count()
+                );
+                assert_container_layout_clean(&target_v, "AppleSiliconHud 456x510");
+            }
+            continue;
+        }
+        let sizes = [
+            ("min", min_sz),
+            ("default", CGSize::new(min_sz.width.max(520.0), min_sz.height.max(260.0))),
+            ("large", CGSize::new(1100.0, 720.0)),
+            ("back-min", min_sz),
+        ];
+        let mut min_first_graph_w = 0.0;
+        let mut large_first_graph_w = 0.0;
+        for (sz_name, sz) in sizes {
+            win.setContentSize(sz);
+            if let Some(cv) = win.contentView() {
+                cv.layoutSubtreeIfNeeded();
+                assert_container_layout_clean(&cv, &format!("{name} {sz_name} {sz:?}"));
+                if *name == "CpuHistory" && cv.subviews().count() >= 2 {
+                    let gw = cv.subviews().objectAtIndex(1).frame().size.width;
+                    if sz_name == "min" {
+                        min_first_graph_w = gw;
+                    } else if sz_name == "large" {
+                        large_first_graph_w = gw;
+                    }
+                }
+            }
+        }
+        if *name == "CpuHistory" {
+            assert!(
+                large_first_graph_w > min_first_graph_w + 40.0,
+                "CpuHistory core graphs did not expand on resize! min={min_first_graph_w} large={large_first_graph_w}"
+            );
+        }
+    }
+
+    // 4. Sample Viewer Window
+    let sample_win = crate::ui::actions::open_sample_viewer(mtm, long_row.key, "Cyberpunk 2077");
+    sample_win.panel.orderOut(None);
+    {
+        let win: &NSWindow = &sample_win.panel;
+        let min_sz = win.contentMinSize();
+        assert!(
+            min_sz.width >= 360.0 && min_sz.height >= 240.0,
+            "SampleViewer must set contentMinSize >= 360x240, got {min_sz:?}"
+        );
+        for (sz_name, sz) in [
+            ("min", min_sz),
+            ("default", CGSize::new(780.0, 540.0)),
+            ("large", CGSize::new(1200.0, 800.0)),
+            ("back-min", min_sz),
+        ] {
+            win.setContentSize(sz);
+            if let Some(cv) = win.contentView() {
+                cv.layoutSubtreeIfNeeded();
+                assert_container_layout_clean(&cv, &format!("SampleViewer {sz_name} {sz:?}"));
+            }
+        }
+    }
+
+    ctrl.fuzz_close_aux_windows();
+    ctrl.fuzz_teardown();
 }
 
 /// Renders a 100% synthetic, realistic macOS hero screenshot of the real native AppKit window
