@@ -12,12 +12,12 @@
 use crate::model::ProcessRow;
 use crate::sys::inspector::{
     build_privileged_diagnostic_spec, build_privileged_osascript_args, is_osascript_user_canceled,
-    run_codesign_entitlements_command, run_command_cancellable, run_footprint_vmmap_command,
-    run_heap_summary_command, run_launchctl_services_command, run_listening_ports_command,
-    run_memgraph_capture_cancellable, run_network_quality_command, run_power_assertions_command,
-    run_recent_logs_command, run_sample_command, run_xctrace_profile_cancellable,
-    sanitize_filename_component, strip_ansi_escapes, DiagnosticKind, InstrumentsTemplate,
-    LogStreamHandle,
+    query_attach_eligibility, run_codesign_entitlements_command, run_command_cancellable,
+    run_footprint_vmmap_command, run_heap_summary_command, run_launchctl_services_command,
+    run_listening_ports_command, run_memgraph_capture_cancellable, run_network_quality_command,
+    run_power_assertions_command, run_recent_logs_command, run_sample_command,
+    run_xctrace_profile_cancellable, sanitize_filename_component, strip_ansi_escapes,
+    AttachEligibility, DiagnosticKind, InstrumentsTemplate, LogStreamHandle,
 };
 use crate::tcb::identity::{verified_signal, verify_mach_incarnation, ProcKey, SignalError};
 use crate::ui::viewer_theme::{
@@ -1480,6 +1480,90 @@ pub fn open_capture_hud_for_test(mtm: MainThreadMarker) -> Rc<CaptureProgressHud
     )
 }
 
+thread_local! {
+    static FALLBACK_VIEWERS: RefCell<Vec<SampleViewerWindow>> = const { RefCell::new(Vec::new()) };
+}
+
+fn retain_fallback_viewer(w: SampleViewerWindow) {
+    FALLBACK_VIEWERS.with(|list| {
+        let mut v = list.borrow_mut();
+        v.retain(|existing| existing.panel.isVisible());
+        v.push(w);
+    });
+}
+
+fn show_injection_fallback_alert(
+    mtm: MainThreadMarker,
+    key: ProcKey,
+    name: &str,
+    template: InstrumentsTemplate,
+    eligibility: AttachEligibility,
+    runtime_detail: Option<&str>,
+) {
+    let tpl = template.template_name();
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Informational);
+
+    match eligibility {
+        AttachEligibility::SipRestricted => {
+            alert.setMessageText(&NSString::from_str(&format!(
+                "Instruments {tpl} Blocked by SIP on “{name}”"
+            )));
+            alert.setInformativeText(&NSString::from_str(&format!(
+                "“{name}” is a System Integrity Protection (SIP) restricted Apple process, so Instruments cannot inject its {tpl} tracker into it.\n\nTime Profiler still works via kernel sampling without disabling SIP."
+            )));
+            alert.addButtonWithTitle(&NSString::from_str("Profile with Time Profiler"));
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                start_instruments_recording_now(
+                    mtm,
+                    key,
+                    name,
+                    InstrumentsTemplate::TimeProfiler,
+                );
+            }
+        }
+        AttachEligibility::HardenedRuntime => {
+            alert.setMessageText(&NSString::from_str(&format!(
+                "Instruments {tpl} Cannot Attach to “{name}”"
+            )));
+            alert.setInformativeText(&NSString::from_str(&format!(
+                "“{name}” uses macOS Hardened Runtime without the get-task-allow entitlement, so Instruments cannot inject its {tpl} tracker into the running process.\n\nUse Capture Memory Graph (.memgraph) or Heap Allocations instead — both use macOS kernel corpse forking and work on hardened processes without root or restarting."
+            )));
+            alert.addButtonWithTitle(&NSString::from_str("Capture Memory Graph (.memgraph)"));
+            alert.addButtonWithTitle(&NSString::from_str("View Heap Allocations"));
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+            let resp = alert.runModal();
+            if resp == NSAlertFirstButtonReturn {
+                start_memgraph_capture_now(mtm, key, name);
+            } else if resp == NSAlertSecondButtonReturn {
+                retain_fallback_viewer(open_heap_viewer(mtm, key, name));
+            }
+        }
+        _ => {
+            alert.setMessageText(&NSString::from_str(&format!(
+                "Instruments {tpl} Could Not Attach to “{name}”"
+            )));
+            let extra = runtime_detail
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("\n\nDetails: {s}"))
+                .unwrap_or_default();
+            alert.setInformativeText(&NSString::from_str(&format!(
+                "“{name}” does not carry com.apple.security.get-task-allow (or macOS Developer Mode is disabled: `sudo DevToolsSecurity -enable`), so Instruments could not inject its {tpl} tracker.\n\nYou can still inspect its live memory right now with kernel corpse forking — no root or restart required.{extra}"
+            )));
+            alert.addButtonWithTitle(&NSString::from_str("Capture Memory Graph (.memgraph)"));
+            alert.addButtonWithTitle(&NSString::from_str("View Heap Allocations"));
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+            let resp = alert.runModal();
+            if resp == NSAlertFirstButtonReturn {
+                start_memgraph_capture_now(mtm, key, name);
+            } else if resp == NSAlertSecondButtonReturn {
+                retain_fallback_viewer(open_heap_viewer(mtm, key, name));
+            }
+        }
+    }
+}
+
 /// Records a `.trace` using the chosen Xcode Instruments template via `/usr/bin/xctrace`
 /// with a non-blocking floating Liquid Glass progress HUD, and opens it in Instruments.
 pub fn record_instruments_for_target(
@@ -1488,6 +1572,19 @@ pub fn record_instruments_for_target(
     name: &str,
     template: InstrumentsTemplate,
 ) {
+    // Zero-subprocess kernel `csops` pre-flight for injection-based templates (`Allocations`, `Leaks`):
+    // immediately offer working corpse-fork / kernel-sampling alternatives instead of failing after attach.
+    if template.requires_process_injection() {
+        let elig = query_attach_eligibility(key.pid());
+        if matches!(
+            elig,
+            AttachEligibility::HardenedRuntime | AttachEligibility::SipRestricted
+        ) {
+            show_injection_fallback_alert(mtm, key, name, template, elig, None);
+            return;
+        }
+    }
+
     let safe_name = sanitize_filename_component(name);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1517,6 +1614,35 @@ pub fn record_instruments_for_target(
         return;
     }
 
+    start_instruments_recording_with_path(mtm, key, name, template, out_path);
+}
+
+fn start_instruments_recording_now(
+    mtm: MainThreadMarker,
+    key: ProcKey,
+    name: &str,
+    template: InstrumentsTemplate,
+) {
+    let safe_name = sanitize_filename_component(name);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let out_path = std::path::PathBuf::from(format!(
+        "/private/tmp/Activity-{safe_name}-{}-{}-{ts}.trace",
+        template.file_slug(),
+        key.pid()
+    ));
+    start_instruments_recording_with_path(mtm, key, name, template, out_path);
+}
+
+fn start_instruments_recording_with_path(
+    mtm: MainThreadMarker,
+    key: ProcKey,
+    name: &str,
+    template: InstrumentsTemplate,
+    out_path: std::path::PathBuf,
+) {
     let hud = CaptureProgressHud::open(
         mtm,
         &format!("Recording {}…", template.template_name()),
@@ -1547,6 +1673,7 @@ pub fn record_instruments_for_target(
             hud_id,
             was_cancelled,
             format!("Instruments {tpl_name} Failed ({proc_name})"),
+            Some((key, proc_name, template)),
             res,
         );
     });
@@ -1556,12 +1683,14 @@ fn dispatch_diagnostic_open_or_reveal(
     hud_id: u64,
     was_cancelled: bool,
     error_title: String,
+    instruments_ctx: Option<(ProcKey, String, InstrumentsTemplate)>,
     result: Result<std::path::PathBuf, String>,
 ) {
     struct OpenResult {
         hud_id: u64,
         was_cancelled: bool,
         error_title: String,
+        instruments_ctx: Option<(ProcKey, String, InstrumentsTemplate)>,
         result: Result<std::path::PathBuf, String>,
     }
     extern "C" fn on_open_done(ctx: *mut std::ffi::c_void) {
@@ -1584,10 +1713,26 @@ fn dispatch_diagnostic_open_or_reveal(
                 }
                 Err(msg) => {
                     if let Some(mtm) = MainThreadMarker::new() {
+                        let clean_msg = strip_ansi_escapes(&msg);
+                        if let Some((key, proc_name, template)) = done.instruments_ctx {
+                            if template.requires_process_injection()
+                                && clean_msg.to_ascii_lowercase().contains("failed to attach")
+                            {
+                                let elig = query_attach_eligibility(key.pid());
+                                show_injection_fallback_alert(
+                                    mtm,
+                                    key,
+                                    &proc_name,
+                                    template,
+                                    elig,
+                                    Some(&clean_msg),
+                                );
+                                return;
+                            }
+                        }
                         let err_alert = NSAlert::new(mtm);
                         err_alert.setAlertStyle(NSAlertStyle::Critical);
                         err_alert.setMessageText(&NSString::from_str(&done.error_title));
-                        let clean_msg = strip_ansi_escapes(&msg);
                         err_alert.setInformativeText(&NSString::from_str(&clean_msg));
                         err_alert.runModal();
                     }
@@ -1607,6 +1752,7 @@ fn dispatch_diagnostic_open_or_reveal(
         hud_id,
         was_cancelled,
         error_title,
+        instruments_ctx,
         result,
     });
     unsafe {
@@ -1802,6 +1948,28 @@ pub fn capture_memgraph_for_target(mtm: MainThreadMarker, key: ProcKey, name: &s
         return;
     }
 
+    start_memgraph_capture_with_path(mtm, key, name, out_path);
+}
+
+fn start_memgraph_capture_now(mtm: MainThreadMarker, key: ProcKey, name: &str) {
+    let safe_name = sanitize_filename_component(name);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let out_path = std::path::PathBuf::from(format!(
+        "/private/tmp/Activity-{safe_name}-{}-{ts}.memgraph",
+        key.pid()
+    ));
+    start_memgraph_capture_with_path(mtm, key, name, out_path);
+}
+
+fn start_memgraph_capture_with_path(
+    mtm: MainThreadMarker,
+    key: ProcKey,
+    name: &str,
+    out_path: std::path::PathBuf,
+) {
     let hud = CaptureProgressHud::open(
         mtm,
         "Capturing Memory Graph…",

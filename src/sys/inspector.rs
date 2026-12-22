@@ -729,6 +729,111 @@ impl InstrumentsTemplate {
             Self::SwiftConcurrency => "swift-concurrency",
         }
     }
+
+    /// Returns `true` for Instruments templates (`Allocations`, `Leaks`) that inject
+    /// `liboainject.dylib` into the target process via `task_for_pid` rather than
+    /// sampling purely from the kernel (`ktrace` / PMU).
+    pub fn requires_process_injection(self) -> bool {
+        matches!(self, Self::Allocations | Self::Leaks)
+    }
+}
+
+/// Code-signing / SIP attach eligibility for Instruments templates that require
+/// in-process library injection (`Allocations`, `Leaks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachEligibility {
+    /// Process carries `CS_GET_TASK_ALLOW` — `Allocations`/`Leaks` can attach directly.
+    Debuggable,
+    /// Process is SIP-restricted (`CS_RESTRICT` or `CS_PLATFORM_BINARY` without `CS_GET_TASK_ALLOW`).
+    SipRestricted,
+    /// Process uses Hardened Runtime (`CS_RUNTIME`) without `com.apple.security.get-task-allow`.
+    HardenedRuntime,
+    /// Non-hardened binary without `com.apple.security.get-task-allow` (requires `DevToolsSecurity -enable` or debug signing).
+    MissingGetTaskAllow,
+    /// Could not query code-signing flags (e.g. different UID or process exited).
+    Unknown,
+}
+
+/// Pure classifier for macOS `<System/sys/codesign.h>` `CS_OPS_STATUS` flags.
+pub fn classify_cs_flags(flags: u32) -> AttachEligibility {
+    const CS_GET_TASK_ALLOW: u32 = 0x0000_0004;
+    const CS_RESTRICT: u32 = 0x0000_0800;
+    const CS_RUNTIME: u32 = 0x0001_0000;
+    const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
+
+    if (flags & CS_GET_TASK_ALLOW) != 0 {
+        AttachEligibility::Debuggable
+    } else if (flags & (CS_RESTRICT | CS_PLATFORM_BINARY)) != 0 {
+        AttachEligibility::SipRestricted
+    } else if (flags & CS_RUNTIME) != 0 {
+        AttachEligibility::HardenedRuntime
+    } else {
+        AttachEligibility::MissingGetTaskAllow
+    }
+}
+
+/// Queries live macOS code-signing flags for `pid` via kernel `csops(CS_OPS_STATUS)`
+/// with zero subprocesses and zero privileges.
+pub fn query_attach_eligibility(pid: i32) -> AttachEligibility {
+    const CS_OPS_STATUS: u32 = 0;
+    unsafe extern "C" {
+        fn csops(
+            pid: libc::pid_t,
+            ops: u32,
+            useraddr: *mut libc::c_void,
+            usersize: usize,
+        ) -> libc::c_int;
+    }
+    if pid <= 0 {
+        return AttachEligibility::Unknown;
+    }
+    let mut flags: u32 = 0;
+    let rc = unsafe {
+        csops(
+            pid,
+            CS_OPS_STATUS,
+            (&mut flags as *mut u32).cast(),
+            std::mem::size_of::<u32>(),
+        )
+    };
+    if rc == 0 {
+        classify_cs_flags(flags)
+    } else {
+        AttachEligibility::Unknown
+    }
+}
+
+/// Cleans and deduplicates noisy `xctrace` failure diagnostics (which often repeat
+/// `* [Error] Failed to attach to target process` 3+ times).
+pub fn format_xctrace_error(raw: &str) -> String {
+    let clean = strip_ansi_escapes(raw);
+    let mut seen: Vec<String> = Vec::new();
+    let mut out_lines: Vec<&str> = Vec::new();
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Recording failed with errors")
+            || trimmed.starts_with("Output file saved as:")
+            || trimmed.starts_with("Run issues were detected")
+        {
+            continue;
+        }
+        let norm = trimmed
+            .trim_start_matches('*')
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if seen.iter().any(|s| s == &norm) {
+            continue;
+        }
+        seen.push(norm);
+        out_lines.push(trimmed);
+    }
+    if out_lines.is_empty() {
+        clean.trim().to_string()
+    } else {
+        out_lines.join("\n")
+    }
 }
 
 /// Returns true if Apple's `xctrace` (Xcode / Instruments CLI) is installed and ready.
@@ -757,6 +862,7 @@ pub fn build_xctrace_record_args(
         template.duration_flag().to_string(),
         "--output".to_string(),
         out_str.to_string(),
+        "--no-prompt".to_string(),
         "--quiet".to_string(),
     ])
 }
@@ -815,6 +921,8 @@ pub fn run_xctrace_profile_cancellable(
     if output.status.success() && out_path.exists() {
         Ok(())
     } else {
+        // Remove any broken/partial .trace bundle xctrace wrote on attach failure.
+        let _ = std::fs::remove_dir_all(out_path);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() {
@@ -824,7 +932,7 @@ pub fn run_xctrace_profile_cancellable(
         } else {
             format!("xctrace exited with status {}", output.status)
         };
-        Err(detail)
+        Err(format_xctrace_error(&detail))
     }
 }
 

@@ -8,12 +8,12 @@
 
 use activity_core::sys::inspector::{
     build_log_stream_args, build_privileged_diagnostic_spec, build_privileged_osascript_args,
-    build_xctrace_record_args, is_osascript_user_canceled, is_xctrace_available,
-    run_codesign_entitlements_command, run_footprint_vmmap_command, run_heap_summary_command,
-    run_launchctl_services_command, run_listening_ports_command, run_memgraph_capture_command,
-    run_power_assertions_command, run_recent_logs_command, run_sample_command,
-    sanitize_filename_component, strip_ansi_escapes, DiagnosticKind, InstrumentsTemplate,
-    LogStreamHandle,
+    build_xctrace_record_args, classify_cs_flags, format_xctrace_error, is_osascript_user_canceled,
+    is_xctrace_available, query_attach_eligibility, run_codesign_entitlements_command,
+    run_footprint_vmmap_command, run_heap_summary_command, run_launchctl_services_command,
+    run_listening_ports_command, run_memgraph_capture_command, run_power_assertions_command,
+    run_recent_logs_command, run_sample_command, sanitize_filename_component, strip_ansi_escapes,
+    AttachEligibility, DiagnosticKind, InstrumentsTemplate, LogStreamHandle,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -78,6 +78,7 @@ fn all_diagnostic_binaries_exist_and_specs_use_valid_macos_flags() {
                 tpl.duration_flag(),
                 "--output",
                 "/private/tmp/test.trace",
+                "--no-prompt",
                 "--quiet",
             ]
         );
@@ -89,6 +90,37 @@ fn all_diagnostic_binaries_exist_and_specs_use_valid_macos_flags() {
             );
         }
     }
+
+    // Verify injection requirement & csops attach-eligibility classification
+    assert!(InstrumentsTemplate::Allocations.requires_process_injection());
+    assert!(InstrumentsTemplate::Leaks.requires_process_injection());
+    assert!(!InstrumentsTemplate::TimeProfiler.requires_process_injection());
+    assert!(!InstrumentsTemplate::SystemTrace.requires_process_injection());
+    assert!(!InstrumentsTemplate::MetalSystemTrace.requires_process_injection());
+    assert!(!InstrumentsTemplate::AnimationHitches.requires_process_injection());
+    assert!(!InstrumentsTemplate::SwiftConcurrency.requires_process_injection());
+
+    assert_eq!(classify_cs_flags(0x2200_0205), AttachEligibility::Debuggable);
+    assert_eq!(classify_cs_flags(0x2201_0305), AttachEligibility::Debuggable);
+    assert_eq!(classify_cs_flags(0x2201_0301), AttachEligibility::HardenedRuntime);
+    assert_eq!(classify_cs_flags(0x2601_5b11), AttachEligibility::SipRestricted);
+    assert_eq!(classify_cs_flags(0x2200_0201), AttachEligibility::MissingGetTaskAllow);
+    assert_eq!(query_attach_eligibility(1), AttachEligibility::SipRestricted);
+    assert_ne!(
+        query_attach_eligibility(std::process::id() as i32),
+        AttachEligibility::Unknown
+    );
+    assert_eq!(query_attach_eligibility(-1), AttachEligibility::Unknown);
+
+    let dedup = format_xctrace_error(
+        "Run issues were detected (trace is still ready to be viewed):\n\
+         * [Error] Failed to attach to target: Failed to attach to target process.\n\
+         * [Error] Failed to attach to target process\n\
+         \t* [Error] Failed to attach to target process.\n\
+         Recording failed with errors. Saving output file...\n\
+         Output file saved as: foo.trace",
+    );
+    assert_eq!(dedup.lines().count(), 2, "expected deduplicated xctrace error, got:\n{dedup}");
 
     let spin = build_privileged_diagnostic_spec(DiagnosticKind::Spindump, 1700000001);
     assert_eq!(spin.binary_path, "/usr/sbin/spindump");

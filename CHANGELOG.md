@@ -2,6 +2,12 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.9] - 2026-12-22
+
+### Fixed & Improved
+- **Instant Hardened Runtime & SIP Attach Check for Instruments (`Allocations` / `Leaks`)**: Uses a zero-subprocess macOS kernel `csops(CS_OPS_STATUS)` pre-check before launching `xctrace` on templates that require `liboainject` attachment. Instead of waiting for a cryptic repeated `Failed to attach to target process` error on Hardened Runtime binaries (like `java`, Chrome, or signed release apps) or SIP-protected Apple processes, Activity immediately explains why and offers 1-click fallbacks that work without root or restarting (**Capture Memory Graph (.memgraph)**, **View Heap Allocations**, or **Profile with Time Profiler**).
+- **`xctrace` Reliability & Cleanup**: Passes `--no-prompt` to `xctrace record`, deletes partial/broken `.trace` bundles if recording fails, and deduplicates noisy repeated `xctrace` attach error lines.
+
 ## [0.1.8] - 2026-12-22
 
 ### Added
