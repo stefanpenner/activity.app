@@ -1246,6 +1246,8 @@ impl ProcessTable {
         };
         add_item("Inspect Process", sel!(contextInspect:));
         add_item("Sample Process", sel!(contextSample:));
+        add_item("Memory Footprint & VM Map", sel!(contextFootprint:));
+        add_item("Capture Memory Graph (.memgraph)…", sel!(contextMemgraph:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_item("Quit / Force Quit…", sel!(contextQuit:));
         add_item("Send Signal to Process…", sel!(contextSendSignal:));

@@ -2,6 +2,17 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.2] - 2026-12-21
+
+### Added & Fixed
+- **Fixed macOS System Diagnostics**: Fixed `Spindump` to use `/usr/sbin/spindump -noTarget 5 10 -o <timestamped-file>` (replacing broken PID-as-duration and invalid `-file` flag), switched `System Diagnostics…` and `Spotlight Diagnostics…` to absolute binary paths without redundant `open /tmp`, moved Finder reveal to the logged-in user via `NSWorkspace`, and surfaced real tool errors via `NSAlert` while staying quiet on auth cancel (`-128`).
+- **Modern macOS 27 diagnostics in Actions (`•••`) & row context menu**:
+  - **Memory Footprint & VM Map** (zero-root kernel corpse `footprint --swapped --wired --forkCorpse` + `vmmap -summary -forkCorpse` in a Refresh/Copy/Save viewer).
+  - **Capture Memory Graph (`.memgraph`)…** (zero-root kernel corpse `leaks --forkCorpse --outputGraph`, opens straight in Xcode Memory Graph Debugger).
+  - **Tailspin Flight Recorder…** (`/usr/bin/tailspin enable && tailspin save`, dumps the last ~20s kernel ring buffer for Instruments).
+  - **Power Assertions & Sleep Blockers** (instant zero-root `pmset -g assertions`, `therm`, and `batt` viewer).
+- **Tests**: Added `tests/diagnostics_verifier.rs` verifying all 10 macOS binary paths, CLI flag contracts, structured `osascript` `on run argv` safety, and live zero-root execution of `pmset`, `footprint + vmmap`, `.memgraph` capture, and `sample`.
+
 ## [0.1.1] - 2026-12-21
 
 ### Fixes

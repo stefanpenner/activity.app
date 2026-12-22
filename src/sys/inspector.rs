@@ -285,6 +285,91 @@ pub fn run_sample_command(pid: i32, duration_secs: u32) -> String {
     let output = Command::new("/usr/bin/sample")
         .args([&pid.to_string(), &duration_secs.to_string(), "-mayDie"])
         .output();
+    format_command_output("/usr/bin/sample", output, "process may require elevated privileges")
+}
+
+/// Runs Apple's `/usr/bin/footprint --pid <pid> --swapped --wired --forkCorpse` and
+/// `/usr/bin/vmmap -summary -forkCorpse <pid>` synchronously (call from a background thread).
+/// Uses kernel corpse forking so the inspected process is never stalled.
+pub fn run_footprint_vmmap_command(pid: i32) -> String {
+    let pid_s = pid.to_string();
+    let fp = Command::new("/usr/bin/footprint")
+        .args(["--pid", &pid_s, "--swapped", "--wired", "--forkCorpse"])
+        .output();
+    let vm = Command::new("/usr/bin/vmmap")
+        .args(["-summary", "-forkCorpse", &pid_s])
+        .output();
+
+    let fp_text = format_command_output(
+        "/usr/bin/footprint",
+        fp,
+        "process may require elevated privileges or SIP opt-out",
+    );
+    let vm_text = format_command_output(
+        "/usr/bin/vmmap",
+        vm,
+        "process may require elevated privileges or SIP opt-out",
+    );
+    format!(
+        "=== MEMORY FOOTPRINT (footprint --swapped --wired --forkCorpse) ===\n{fp_text}\n\n=== VIRTUAL MEMORY SUMMARY (vmmap -summary -forkCorpse) ===\n{vm_text}"
+    )
+}
+
+/// Captures an Xcode-compatible `.memgraph` snapshot using `/usr/bin/leaks --forkCorpse`
+/// without stalling the target process.
+pub fn run_memgraph_capture_command(pid: i32, out_path: &std::path::Path) -> Result<String, String> {
+    let out_str = out_path
+        .to_str()
+        .ok_or_else(|| "Output path is not valid UTF-8.".to_string())?;
+    let flag = format!("--outputGraph={out_str}");
+    let output = Command::new("/usr/bin/leaks")
+        .args(["--forkCorpse", &flag, &pid.to_string()])
+        .output()
+        .map_err(|e| format!("Failed to launch /usr/bin/leaks: {e}"))?;
+    if out_path.exists() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if stdout.is_empty() {
+            format!("Saved memory graph to {out_str}")
+        } else {
+            stdout
+        })
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exited with status {}", output.status)
+        };
+        Err(detail)
+    }
+}
+
+/// Captures live macOS power assertions, sleep blockers, thermal state, and battery status
+/// using zero-root `/usr/bin/pmset`.
+pub fn run_power_assertions_command() -> String {
+    let assertions = Command::new("/usr/bin/pmset")
+        .args(["-g", "assertions"])
+        .output();
+    let therm = Command::new("/usr/bin/pmset").args(["-g", "therm"]).output();
+    let batt = Command::new("/usr/bin/pmset").args(["-g", "batt"]).output();
+
+    let a_txt = format_command_output("/usr/bin/pmset -g assertions", assertions, "unavailable");
+    let t_txt = format_command_output("/usr/bin/pmset -g therm", therm, "unavailable");
+    let b_txt = format_command_output("/usr/bin/pmset -g batt", batt, "unavailable");
+
+    format!(
+        "=== POWER ASSERTIONS & SLEEP BLOCKERS (pmset -g assertions) ===\n{a_txt}\n\n=== THERMAL & PERFORMANCE WARNINGS (pmset -g therm) ===\n{t_txt}\n\n=== BATTERY & POWER SOURCE (pmset -g batt) ===\n{b_txt}"
+    )
+}
+
+fn format_command_output(
+    label: &str,
+    output: std::io::Result<std::process::Output>,
+    empty_hint: &str,
+) -> String {
     match output {
         Ok(out) => {
             let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -295,12 +380,146 @@ pub fn run_sample_command(pid: i32, duration_secs: u32) -> String {
                 }
                 text.push_str(&err);
             }
-            if text.is_empty() {
-                "No sample output returned (process may require elevated privileges).".into()
+            if text.trim().is_empty() {
+                format!("No output returned from {label} ({empty_hint}).")
             } else {
                 text
             }
         }
-        Err(e) => format!("Failed to launch /usr/bin/sample: {e}"),
+        Err(e) => format!("Failed to launch {label}: {e}"),
     }
+}
+
+/// Sanitizes a process name for safe inclusion in a `/tmp` diagnostic filename.
+pub fn sanitize_filename_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "process".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    Spindump,
+    Tailspin,
+    SystemDiagnostics,
+    SpotlightDiagnostics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivilegedDiagnosticSpec {
+    pub kind: DiagnosticKind,
+    pub binary_path: &'static str,
+    pub title: &'static str,
+    pub info: String,
+    pub shell_cmd: String,
+    pub reveal_path: Option<std::path::PathBuf>,
+}
+
+/// Builds a verified macOS 27 command specification for privileged system diagnostics.
+/// Uses absolute binary paths, verified flags (`-noTarget` + `-o` for `spindump`,
+/// positional path for `tailspin save`, `-u` for `sysdiagnose`, `-f /tmp` for `mddiagnose`),
+/// and returns any output path to reveal in Finder as the logged-in user after completion.
+pub fn build_privileged_diagnostic_spec(
+    kind: DiagnosticKind,
+    timestamp_secs: u64,
+) -> PrivilegedDiagnosticSpec {
+    match kind {
+        DiagnosticKind::Spindump => {
+            let out_path = std::path::PathBuf::from(format!(
+                "/tmp/activity-spindump-{timestamp_secs}.txt"
+            ));
+            let shell_cmd = format!(
+                "/usr/sbin/spindump -noTarget 5 10 -o '{}'",
+                out_path.display()
+            );
+            PrivilegedDiagnosticSpec {
+                kind,
+                binary_path: "/usr/sbin/spindump",
+                title: "Run System-Wide Spindump?",
+                info: format!(
+                    "Captures a 5-second system-wide user & kernel callstack trace to {} and reveals it in Finder. Administrator privileges are required.",
+                    out_path.display()
+                ),
+                shell_cmd,
+                reveal_path: Some(out_path),
+            }
+        }
+        DiagnosticKind::Tailspin => {
+            let out_path = std::path::PathBuf::from(format!(
+                "/tmp/activity-tailspin-{timestamp_secs}.tailspin"
+            ));
+            let shell_cmd = format!(
+                "/usr/bin/tailspin enable && /usr/bin/tailspin save -r 'Activity.app capture' '{}'",
+                out_path.display()
+            );
+            PrivilegedDiagnosticSpec {
+                kind,
+                binary_path: "/usr/bin/tailspin",
+                title: "Capture Tailspin Flight Recorder?",
+                info: format!(
+                    "Dumps macOS's kernel flight recorder ring buffer (enables tailspin if disabled) to {} and reveals it in Finder (double-click to open in Instruments). Administrator privileges are required.",
+                    out_path.display()
+                ),
+                shell_cmd,
+                reveal_path: Some(out_path),
+            }
+        }
+        DiagnosticKind::SpotlightDiagnostics => PrivilegedDiagnosticSpec {
+            kind,
+            binary_path: "/usr/bin/mddiagnose",
+            title: "Run Spotlight Diagnostics?",
+            info: "Runs Apple's /usr/bin/mddiagnose utility, writes the diagnostic archive to /tmp, and reveals it in Finder when complete. Administrator privileges are required.".to_string(),
+            shell_cmd: "/usr/bin/mddiagnose -f /tmp".to_string(),
+            reveal_path: None,
+        },
+        DiagnosticKind::SystemDiagnostics => PrivilegedDiagnosticSpec {
+            kind,
+            binary_path: "/usr/bin/sysdiagnose",
+            title: "Run System Diagnostics?",
+            info: "Runs Apple's /usr/bin/sysdiagnose utility (takes 1–3 minutes) and reveals the archive in /private/var/tmp when complete. Administrator privileges are required.".to_string(),
+            shell_cmd: "/usr/bin/sysdiagnose -u".to_string(),
+            reveal_path: None,
+        },
+    }
+}
+
+/// Builds structured `osascript` argv that passes `shell_cmd` as `item 1 of argv`
+/// (zero AppleScript string-quoting injection).
+pub fn build_privileged_osascript_args(shell_cmd: &str) -> Result<Vec<String>, &'static str> {
+    if shell_cmd.is_empty() {
+        return Err("Diagnostic command is empty.");
+    }
+    if shell_cmd.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err("Diagnostic command contains unsupported control characters.");
+    }
+    Ok(vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "do shell script (item 1 of argv) with administrator privileges".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        shell_cmd.to_string(),
+    ])
+}
+
+/// Returns true when `osascript` stderr indicates the user intentionally dismissed
+/// the macOS administrator authorization prompt (`-128` / `User canceled`).
+pub fn is_osascript_user_canceled(stderr: &str) -> bool {
+    stderr.contains("(-128)") || stderr.contains("User canceled")
 }

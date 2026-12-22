@@ -9,9 +9,11 @@
 
 use crate::model::{ColumnId, DockIconMode, SystemSnapshot, TabKind, UpdateInterval};
 use crate::sampler::{MainCallbackGate, SamplerHandle};
+use crate::sys::inspector::DiagnosticKind;
 use crate::tcb::view_state::FreezeToken;
 use crate::ui::actions::{
-    confirm_and_quit_targets, copy_string_to_pasteboard, open_sample_viewer,
+    capture_memgraph_for_target, confirm_and_quit_targets, copy_string_to_pasteboard,
+    open_footprint_viewer, open_power_assertions_viewer, open_sample_viewer,
     prompt_and_send_signal, relaunch_elevated, reveal_in_finder, run_diagnostics_dialog,
     show_about_panel, ActionTarget, SampleViewerWindow,
 };
@@ -515,6 +517,44 @@ define_class!(
             }
         }
 
+        #[unsafe(method(contextFootprint:))]
+        fn action_ctx_footprint(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.take_menu_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                let w = Rc::new(open_footprint_viewer(mtm, t.key, &t.name));
+                if headless {
+                    w.panel.orderOut(None);
+                }
+                self.ivars().sample_windows.borrow_mut().push(w);
+            }
+        }
+
+        #[unsafe(method(contextMemgraph:))]
+        fn action_ctx_memgraph(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            if self.ivars().state.borrow().headless_fuzz {
+                return;
+            }
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.take_menu_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                capture_memgraph_for_target(mtm, t.key, &t.name);
+            }
+        }
+
         #[unsafe(method(contextRevealFinder:))]
         fn action_ctx_reveal(&self, _sender: Option<&AnyObject>) {
             let targets = {
@@ -584,19 +624,79 @@ define_class!(
             }
         }
 
+        #[unsafe(method(menuFootprintSelected:))]
+        fn action_menu_footprint(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.capture_selected_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                let w = Rc::new(open_footprint_viewer(mtm, t.key, &t.name));
+                if headless {
+                    w.panel.orderOut(None);
+                }
+                self.ivars().sample_windows.borrow_mut().push(w);
+            }
+        }
+
+        #[unsafe(method(menuCaptureMemgraph:))]
+        fn action_menu_memgraph(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            if self.ivars().state.borrow().headless_fuzz {
+                return;
+            }
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.capture_selected_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                capture_memgraph_for_target(mtm, t.key, &t.name);
+            }
+        }
+
+        #[unsafe(method(menuPowerAssertions:))]
+        fn action_power_assertions(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let w = Rc::new(open_power_assertions_viewer(mtm));
+            if headless {
+                w.panel.orderOut(None);
+            }
+            self.ivars().sample_windows.borrow_mut().push(w);
+        }
+
         #[unsafe(method(menuRunSpindump:))]
         fn action_spindump(&self, _sender: Option<&AnyObject>) {
-            run_diagnostics_dialog(MainThreadMarker::from(self), "spindump");
+            run_diagnostics_dialog(MainThreadMarker::from(self), DiagnosticKind::Spindump);
+        }
+
+        #[unsafe(method(menuRunTailspin:))]
+        fn action_tailspin(&self, _sender: Option<&AnyObject>) {
+            run_diagnostics_dialog(MainThreadMarker::from(self), DiagnosticKind::Tailspin);
         }
 
         #[unsafe(method(menuRunSysDiag:))]
         fn action_sys_diag(&self, _sender: Option<&AnyObject>) {
-            run_diagnostics_dialog(MainThreadMarker::from(self), "sysdiag");
+            run_diagnostics_dialog(
+                MainThreadMarker::from(self),
+                DiagnosticKind::SystemDiagnostics,
+            );
         }
 
         #[unsafe(method(menuRunSpotlightDiag:))]
         fn action_spotlight_diag(&self, _sender: Option<&AnyObject>) {
-            run_diagnostics_dialog(MainThreadMarker::from(self), "spotlight");
+            run_diagnostics_dialog(
+                MainThreadMarker::from(self),
+                DiagnosticKind::SpotlightDiagnostics,
+            );
         }
 
         #[unsafe(method(menuRevealSelected:))]
@@ -1389,7 +1489,12 @@ impl AppController {
             actions_menu.addItem(&mi);
         };
         add_act("Sample Process", sel!(menuSampleSelected:));
-        add_act("Spindump", sel!(menuRunSpindump:));
+        add_act("Memory Footprint & VM Map", sel!(menuFootprintSelected:));
+        add_act("Capture Memory Graph (.memgraph)…", sel!(menuCaptureMemgraph:));
+        actions_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add_act("Spindump (System-Wide)", sel!(menuRunSpindump:));
+        add_act("Tailspin Flight Recorder…", sel!(menuRunTailspin:));
+        add_act("Power Assertions & Sleep Blockers", sel!(menuPowerAssertions:));
         add_act("System Diagnostics…", sel!(menuRunSysDiag:));
         add_act("Spotlight Diagnostics…", sel!(menuRunSpotlightDiag:));
         actions_menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -1793,7 +1898,11 @@ impl AppController {
         );
         mk_item(&view_menu, "Send Signal to Process…", sel!(menuSendSignal:), "", None, 0, Some(owner));
         mk_item(&view_menu, "Sample Process", sel!(menuSampleSelected:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Run Spindump", sel!(menuRunSpindump:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Memory Footprint & VM Map", sel!(menuFootprintSelected:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Capture Memory Graph (.memgraph)…", sel!(menuCaptureMemgraph:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Run Spindump (System-Wide)", sel!(menuRunSpindump:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Capture Tailspin Flight Recorder…", sel!(menuRunTailspin:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Power Assertions & Sleep Blockers", sel!(menuPowerAssertions:), "", None, 0, Some(owner));
         mk_item(&view_menu, "Run System Diagnostics…", sel!(menuRunSysDiag:), "", None, 0, Some(owner));
         mk_item(&view_menu, "Spotlight Diagnostics…", sel!(menuRunSpotlightDiag:), "", None, 0, Some(owner));
         mk_item(&view_menu, "Clear CPU History", sel!(menuClearCpuHistory:), "", None, 0, Some(owner));

@@ -10,7 +10,11 @@
 //! - `SampleViewerWindow` carries `ProcKey` + request generation (never bare PID refresh).
 
 use crate::model::ProcessRow;
-use crate::sys::inspector::run_sample_command;
+use crate::sys::inspector::{
+    build_privileged_diagnostic_spec, build_privileged_osascript_args, is_osascript_user_canceled,
+    run_footprint_vmmap_command, run_memgraph_capture_command, run_power_assertions_command,
+    run_sample_command, sanitize_filename_component, DiagnosticKind,
+};
 use crate::tcb::identity::{verified_signal, verify_mach_incarnation, ProcKey, SignalError};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
@@ -233,8 +237,58 @@ pub fn reveal_in_finder(exe_path: Option<&str>) {
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&arr);
 }
 
+#[derive(Clone, Copy)]
+enum DiagnosticViewerMode {
+    Sample(ProcKey),
+    FootprintVmmap(ProcKey),
+    PowerAssertions,
+}
+
+impl DiagnosticViewerMode {
+    fn window_title(self, name: &str) -> String {
+        match self {
+            Self::Sample(k) => format!("Sample of {name} ({})", k.pid()),
+            Self::FootprintVmmap(k) => format!("Memory Footprint & VM Map — {name} ({})", k.pid()),
+            Self::PowerAssertions => "Power Assertions & Sleep Blockers".to_string(),
+        }
+    }
+
+    fn default_filename(self, name: &str) -> String {
+        match self {
+            Self::Sample(k) => format!("Sample of {name} ({}).txt", k.pid()),
+            Self::FootprintVmmap(k) => format!("Footprint of {name} ({}).txt", k.pid()),
+            Self::PowerAssertions => "Power Assertions.txt".to_string(),
+        }
+    }
+
+    fn loading_message(self, name: &str) -> String {
+        match self {
+            Self::Sample(k) => format!("Sampling {name} (PID {}) for 2 seconds… Please wait.", k.pid()),
+            Self::FootprintVmmap(k) => format!(
+                "Inspecting memory footprint & VM map for {name} (PID {}) via kernel corpse…",
+                k.pid()
+            ),
+            Self::PowerAssertions => "Reading macOS power assertions & thermal state…".to_string(),
+        }
+    }
+
+    fn run_blocking(self) -> String {
+        match self {
+            Self::Sample(key) => match verify_sample_target(key) {
+                Ok(pid) => run_sample_command(pid, 2),
+                Err(msg) => format!("Cannot sample process (PID {}): {msg}", key.pid()),
+            },
+            Self::FootprintVmmap(key) => match verify_sample_target(key) {
+                Ok(pid) => run_footprint_vmmap_command(pid),
+                Err(msg) => format!("Cannot inspect footprint (PID {}): {msg}", key.pid()),
+            },
+            Self::PowerAssertions => run_power_assertions_command(),
+        }
+    }
+}
+
 pub struct SampleViewerHandlerIvars {
-    key: ProcKey,
+    mode: DiagnosticViewerMode,
     name: String,
     latest_gen: Arc<AtomicU64>,
     text_view: RefCell<Option<Retained<NSTextView>>>,
@@ -262,11 +316,8 @@ define_class!(
             let Some(tv) = tv_opt else { return };
             let text = tv.string().to_string();
             let sp = NSSavePanel::savePanel(mtm);
-            sp.setNameFieldStringValue(&NSString::from_str(&format!(
-                "Sample of {} ({}).txt",
-                self.ivars().name,
-                self.ivars().key.pid()
-            )));
+            let fname = self.ivars().mode.default_filename(&self.ivars().name);
+            sp.setNameFieldStringValue(&NSString::from_str(&fname));
             if sp.runModal() == NSModalResponseOK {
                 if let Some(url) = sp.URL() {
                     if let Some(path) = url.path() {
@@ -280,14 +331,10 @@ define_class!(
         fn refresh_sample(&self, _sender: Option<&objc2::runtime::AnyObject>) {
             let tv_opt = self.ivars().text_view.borrow().clone();
             let Some(tv) = tv_opt else { return };
-            let key = self.ivars().key;
+            let mode = self.ivars().mode;
             let generation = self.ivars().latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            tv.setString(&NSString::from_str(&format!(
-                "Sampling {} (PID {}) for 2 seconds… Please wait.",
-                self.ivars().name,
-                key.pid()
-            )));
-            spawn_sample_into_textview(tv, key, generation, Arc::clone(&self.ivars().latest_gen));
+            tv.setString(&NSString::from_str(&mode.loading_message(&self.ivars().name)));
+            spawn_diagnostic_into_textview(tv, mode, generation, Arc::clone(&self.ivars().latest_gen));
         }
     }
 );
@@ -295,13 +342,13 @@ define_class!(
 impl SampleViewerHandler {
     fn new(
         mtm: MainThreadMarker,
-        key: ProcKey,
+        mode: DiagnosticViewerMode,
         name: String,
         latest_gen: Arc<AtomicU64>,
         tv: Retained<NSTextView>,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(SampleViewerHandlerIvars {
-            key,
+            mode,
             name,
             latest_gen,
             text_view: RefCell::new(Some(tv)),
@@ -331,18 +378,15 @@ fn verify_sample_target(key: ProcKey) -> Result<i32, &'static str> {
     }
 }
 
-fn spawn_sample_into_textview(
+fn spawn_diagnostic_into_textview(
     text_view: Retained<NSTextView>,
-    key: ProcKey,
+    mode: DiagnosticViewerMode,
     generation: u64,
     latest_gen: Arc<AtomicU64>,
 ) {
     let tv_raw = Retained::into_raw(text_view) as usize;
     std::thread::spawn(move || {
-        let output = match verify_sample_target(key) {
-            Ok(pid) => run_sample_command(pid, 2),
-            Err(msg) => format!("Cannot sample process (PID {}): {msg}", key.pid()),
-        };
+        let output = mode.run_blocking();
         struct SampleDone {
             tv_raw: usize,
             generation: u64,
@@ -469,7 +513,24 @@ pub struct SampleViewerWindow {
 
 /// Opens a scrollable monospaced Sample Viewer panel keyed by `ProcKey` + request generation.
 pub fn open_sample_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> SampleViewerWindow {
-    let pid = key.pid();
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::Sample(key), name)
+}
+
+/// Opens a zero-root Memory Footprint & VM Map viewer (`footprint` + `vmmap --forkCorpse`).
+pub fn open_footprint_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> SampleViewerWindow {
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::FootprintVmmap(key), name)
+}
+
+/// Opens an instant zero-root Power Assertions & Sleep Blockers viewer (`pmset -g assertions/therm/batt`).
+pub fn open_power_assertions_viewer(mtm: MainThreadMarker) -> SampleViewerWindow {
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::PowerAssertions, "System")
+}
+
+fn open_diagnostic_viewer(
+    mtm: MainThreadMarker,
+    mode: DiagnosticViewerMode,
+    name: &str,
+) -> SampleViewerWindow {
     let w = 780.0;
     let h = 540.0;
     let rect = CGRect::new(CGPoint::new(180.0, 140.0), CGSize::new(w, h));
@@ -484,7 +545,7 @@ pub fn open_sample_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> Sa
         NSBackingStoreType::Buffered,
         false,
     );
-    panel.setTitle(&NSString::from_str(&format!("Sample of {name} ({pid})")));
+    panel.setTitle(&NSString::from_str(&mode.window_title(name)));
     panel.setContentMinSize(CGSize::new(360.0, 240.0));
     unsafe { panel.setReleasedWhenClosed(false) };
 
@@ -505,17 +566,14 @@ pub fn open_sample_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> Sa
     text_view.setEditable(false);
     text_view.setSelectable(true);
     text_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
-    text_view.setString(&NSString::from_str(&format!(
-        "Sampling {} (PID {}) for 2 seconds… Please wait.",
-        name, pid
-    )));
+    text_view.setString(&NSString::from_str(&mode.loading_message(name)));
     scroll.setDocumentView(Some(&text_view));
     root.addSubview(&scroll);
 
     let latest_gen = Arc::new(AtomicU64::new(1));
     let handler = SampleViewerHandler::new(
         mtm,
-        key,
+        mode,
         name.to_string(),
         Arc::clone(&latest_gen),
         text_view.clone(),
@@ -549,10 +607,101 @@ pub fn open_sample_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> Sa
     panel.setContentView(Some(&root));
     panel.makeKeyAndOrderFront(None);
 
-    spawn_sample_into_textview(text_view, key, 1, latest_gen);
+    spawn_diagnostic_into_textview(text_view, mode, 1, latest_gen);
     SampleViewerWindow {
         panel,
         _handler: handler,
+    }
+}
+
+/// Captures an Xcode-compatible `.memgraph` snapshot using `/usr/bin/leaks --forkCorpse`
+/// on a background thread and reveals the saved file in Finder (or shows an error alert).
+pub fn capture_memgraph_for_target(mtm: MainThreadMarker, key: ProcKey, name: &str) {
+    let safe_name = sanitize_filename_component(name);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let out_path = std::path::PathBuf::from(format!(
+        "/tmp/Activity-{safe_name}-{}-{ts}.memgraph",
+        key.pid()
+    ));
+
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&format!(
+        "Capture Memory Graph for “{name}”?"
+    )));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "Uses a kernel corpse fork (zero process pause) to save an Xcode Memory Graph to {} and reveal it in Finder.",
+        out_path.display()
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("Capture"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    if alert.runModal() != NSAlertFirstButtonReturn {
+        return;
+    }
+
+    let proc_name = name.to_string();
+    std::thread::spawn(move || {
+        let res = match verify_sample_target(key) {
+            Ok(pid) => run_memgraph_capture_command(pid, &out_path).map(|_| out_path),
+            Err(msg) => Err(msg.to_string()),
+        };
+        dispatch_diagnostic_completion(
+            format!("Memory Graph Failed ({proc_name})"),
+            res.map(Some),
+        );
+    });
+}
+
+fn dispatch_diagnostic_completion(
+    error_title: String,
+    result: Result<Option<std::path::PathBuf>, String>,
+) {
+    struct DiagResult {
+        error_title: String,
+        result: Result<Option<std::path::PathBuf>, String>,
+    }
+    extern "C" fn on_diag_done(ctx: *mut std::ffi::c_void) {
+        objc2::rc::autoreleasepool(|_| {
+            let done = unsafe { Box::from_raw(ctx as *mut DiagResult) };
+            match done.result {
+                Ok(Some(path)) => {
+                    if path.exists() {
+                        reveal_in_finder(path.to_str());
+                    }
+                }
+                Ok(None) => {}
+                Err(msg) => {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        let err_alert = NSAlert::new(mtm);
+                        err_alert.setAlertStyle(NSAlertStyle::Critical);
+                        err_alert.setMessageText(&NSString::from_str(&done.error_title));
+                        err_alert.setInformativeText(&NSString::from_str(&msg));
+                        err_alert.runModal();
+                    }
+                }
+            }
+        });
+    }
+    unsafe extern "C" {
+        static _dispatch_main_q: std::ffi::c_void;
+        fn dispatch_async_f(
+            queue: *const std::ffi::c_void,
+            context: *mut std::ffi::c_void,
+            work: extern "C" fn(*mut std::ffi::c_void),
+        );
+    }
+    let boxed = Box::new(DiagResult {
+        error_title,
+        result,
+    });
+    unsafe {
+        dispatch_async_f(
+            &_dispatch_main_q as *const std::ffi::c_void,
+            Box::into_raw(boxed).cast(),
+            on_diag_done,
+        );
     }
 }
 
@@ -592,40 +741,62 @@ pub fn build_elevated_osascript_args(exe: &Path) -> Result<Vec<String>, &'static
     ])
 }
 
-/// Oracle diagnostic actions (`Spindump`, `System Diagnostics…`, `Spotlight Diagnostics…`).
-pub fn run_diagnostics_dialog(mtm: MainThreadMarker, kind: &str) {
-    let (title, info, shell_cmd) = match kind {
-        "spindump" => (
-            "Run Spindump?",
-            "Spindump captures a system-wide stack trace of all processes to /tmp/activity-rs-spindump.txt and reveals it in Finder. Administrator privileges are required.",
-            "spindump 5 10 -file /tmp/activity-rs-spindump.txt && open -R /tmp/activity-rs-spindump.txt",
-        ),
-        "spotlight" => (
-            "Run Spotlight Diagnostics?",
-            "Spotlight Diagnostics runs mddiagnose and reveals the generated archive in Finder.",
-            "mddiagnose -f /tmp && open /tmp",
-        ),
-        _ => (
-            "Run System Diagnostics?",
-            "System Diagnostics runs Apple's sysdiagnose utility and displays the resulting archive in Finder when complete. Administrator privileges are required.",
-            "sysdiagnose -u",
-        ),
+/// Verified macOS privileged diagnostic actions (`Spindump`, `Tailspin`, `System Diagnostics…`,
+/// `Spotlight Diagnostics…`). Uses structured `osascript` `on run argv`, reveals output files as
+/// the logged-in user, stays quiet on user auth cancel (`-128`), and surfaces real errors via alert.
+pub fn run_diagnostics_dialog(mtm: MainThreadMarker, kind: DiagnosticKind) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let spec = build_privileged_diagnostic_spec(kind, ts);
+    let args = match build_privileged_osascript_args(&spec.shell_cmd) {
+        Ok(a) => a,
+        Err(msg) => {
+            let err_alert = NSAlert::new(mtm);
+            err_alert.setAlertStyle(NSAlertStyle::Critical);
+            err_alert.setMessageText(&NSString::from_str(spec.title));
+            err_alert.setInformativeText(&NSString::from_str(msg));
+            err_alert.runModal();
+            return;
+        }
     };
+
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(info));
+    alert.setMessageText(&NSString::from_str(spec.title));
+    alert.setInformativeText(&NSString::from_str(&spec.info));
     alert.addButtonWithTitle(&NSString::from_str("Run"));
     alert.addButtonWithTitle(&NSString::from_str("Cancel"));
     if alert.runModal() != NSAlertFirstButtonReturn {
         return;
     }
-    let script = format!(
-        "do shell script \"{}\" with administrator privileges",
-        shell_cmd
-    );
-    let mut cmd = Command::new("/usr/bin/osascript");
-    cmd.args(["-e", &script]);
-    let _ = spawn_and_reap(cmd);
+
+    let err_title = format!("{} Failed", spec.title.trim_end_matches('?'));
+    let reveal_path = spec.reveal_path;
+    std::thread::spawn(move || {
+        let out = Command::new("/usr/bin/osascript").args(&args).output();
+        let res = match out {
+            Ok(o) if o.status.success() => Ok(reveal_path),
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                if is_osascript_user_canceled(&stderr) {
+                    Ok(None)
+                } else {
+                    let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    let detail = if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("Diagnostic exited with status {}", o.status)
+                    };
+                    Err(detail)
+                }
+            }
+            Err(e) => Err(format!("Failed to launch /usr/bin/osascript: {e}")),
+        };
+        dispatch_diagnostic_completion(err_title, res);
+    });
 }
 
 /// Opt-in elevation via macOS Authorization prompt (relaunches the current binary elevated).

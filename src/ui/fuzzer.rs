@@ -1945,15 +1945,19 @@ fn verify_all_window_layouts(mtm: MainThreadMarker) {
         }
     }
 
-    // 4. Sample Viewer Window
+    // 4. Sample Viewer + Power Assertions Viewer Windows
     let sample_win = crate::ui::actions::open_sample_viewer(mtm, long_row.key, "Cyberpunk 2077");
     sample_win.panel.orderOut(None);
-    {
-        let win: &NSWindow = &sample_win.panel;
+    let power_win = crate::ui::actions::open_power_assertions_viewer(mtm);
+    power_win.panel.orderOut(None);
+    for (vname, win) in [
+        ("SampleViewer", &sample_win.panel as &NSWindow),
+        ("PowerAssertionsViewer", &power_win.panel as &NSWindow),
+    ] {
         let min_sz = win.contentMinSize();
         assert!(
             min_sz.width >= 360.0 && min_sz.height >= 240.0,
-            "SampleViewer must set contentMinSize >= 360x240, got {min_sz:?}"
+            "[{vname}] must set contentMinSize >= 360x240, got {min_sz:?}"
         );
         for (sz_name, sz) in [
             ("min", min_sz),
@@ -1964,7 +1968,7 @@ fn verify_all_window_layouts(mtm: MainThreadMarker) {
             win.setContentSize(sz);
             if let Some(cv) = win.contentView() {
                 cv.layoutSubtreeIfNeeded();
-                assert_container_layout_clean(&cv, &format!("SampleViewer {sz_name} {sz:?}"));
+                assert_container_layout_clean(&cv, &format!("{vname} {sz_name} {sz:?}"));
             }
         }
     }
