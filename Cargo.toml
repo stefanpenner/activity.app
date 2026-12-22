@@ -1,6 +1,6 @@
 [package]
 name = "activity-rs"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/stefanpenner/activity.app"
@@ -30,7 +30,7 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std", "alloc", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary",
     "NSEnumerator", "NSGeometry", "NSIndexSet", "NSNotification",
-    "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSString", "NSURL",
+    "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSString", "NSTimer", "NSURL",
     "NSUserDefaults", "NSValue", "NSAttributedString", "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -39,7 +39,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSImageView",
     "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSMenuToolbarItem", "NSOutlineView", "NSPanel", "NSResponder",
     "NSRunningApplication", "NSScreen", "NSScrollView", "NSSearchField", "NSSearchToolbarItem",
-    "NSSegmentedControl", "NSSplitView", "NSStackView", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTabView",
+    "NSSegmentedControl", "NSSplitView", "NSStackView", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSProgressIndicator", "NSTabView",
     "NSTabViewItem", "NSTableCellView", "NSTableColumn", "NSTableHeaderCell", "NSTableHeaderView",
     "NSTableRowView", "NSTableView", "NSText", "NSTextField", "NSTextFieldCell", "NSTextStorage", "NSTextView",
     "NSToolbar", "NSToolbarItem", "NSView", "NSVisualEffectView", "NSWindow",

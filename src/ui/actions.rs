@@ -12,11 +12,12 @@
 use crate::model::ProcessRow;
 use crate::sys::inspector::{
     build_privileged_diagnostic_spec, build_privileged_osascript_args, is_osascript_user_canceled,
-    run_codesign_entitlements_command, run_footprint_vmmap_command, run_heap_summary_command,
-    run_launchctl_services_command, run_listening_ports_command, run_memgraph_capture_command,
-    run_network_quality_command, run_power_assertions_command, run_recent_logs_command,
-    run_sample_command, run_xctrace_profile_command, sanitize_filename_component,
-    strip_ansi_escapes, DiagnosticKind, InstrumentsTemplate, LogStreamHandle,
+    run_codesign_entitlements_command, run_command_cancellable, run_footprint_vmmap_command,
+    run_heap_summary_command, run_launchctl_services_command, run_listening_ports_command,
+    run_memgraph_capture_cancellable, run_network_quality_command, run_power_assertions_command,
+    run_recent_logs_command, run_sample_command, run_xctrace_profile_cancellable,
+    sanitize_filename_component, strip_ansi_escapes, DiagnosticKind, InstrumentsTemplate,
+    LogStreamHandle,
 };
 use crate::tcb::identity::{verified_signal, verify_mach_incarnation, ProcKey, SignalError};
 use crate::ui::viewer_theme::{
@@ -27,23 +28,27 @@ use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
-    NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSFocusRingType, NSFont,
-    NSFontWeightSemibold, NSLineBreakMode, NSModalResponseOK, NSPanel, NSPopUpButton,
-    NSRunningApplication, NSSavePanel, NSScrollView, NSTextAlignment, NSTextField, NSTextView,
-    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSControlSize, NSFloatingWindowLevel,
+    NSFocusRingType, NSFont, NSFontWeightSemibold, NSLineBreakMode, NSModalResponseOK, NSPanel,
+    NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSRunningApplication,
+    NSSavePanel, NSScreen, NSScrollView, NSTextAlignment, NSTextField, NSTextView, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSRange, NSRect,
-    NSSize, NSString, NSURL,
+    NSSize, NSString, NSTimer, NSURL,
 };
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::time::Instant;
 
 /// Immutable target captured at action initiation (never re-resolved by PID/selection later).
 #[derive(Clone)]
@@ -303,6 +308,20 @@ impl DiagnosticViewerMode {
         }
     }
 
+    fn loading_badge(&self) -> &'static str {
+        match self {
+            Self::Sample(_) => "Sampling (2s)…",
+            Self::FootprintVmmap(_) => "Reading footprint…",
+            Self::HeapSummary(_) => "Scanning heap…",
+            Self::RecentLogs(_) => "Loading 5m logs…",
+            Self::Codesign(_) => "Checking signature…",
+            Self::ListeningPorts => "Listing ports…",
+            Self::PowerAssertions => "Reading pmset…",
+            Self::NetworkQuality => "Testing RPM…",
+            Self::LaunchctlServices => "Listing services…",
+        }
+    }
+
     fn loading_message(&self, name: &str) -> String {
         match self {
             Self::Sample(k) => format!("Sampling {name} (PID {}) for 2 seconds… Please wait.", k.pid()),
@@ -360,7 +379,9 @@ pub struct SampleViewerHandlerIvars {
     scroll_view: RefCell<Option<Retained<NSScrollView>>>,
     text_view: RefCell<Option<Retained<NSTextView>>>,
     pause_btn: RefCell<Option<Retained<NSButton>>>,
+    spinner: RefCell<Option<Retained<NSProgressIndicator>>>,
     status_lbl: RefCell<Option<Retained<NSTextField>>>,
+    root_view: RefCell<Option<Retained<SampleViewerRootView>>>,
 }
 
 define_class!(
@@ -412,7 +433,26 @@ define_class!(
             let mode = self.ivars().mode.clone();
             let generation = self.ivars().latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
             set_styled_document(&tv, mode.highlight_kind(), &mode.loading_message(&self.ivars().name));
-            spawn_diagnostic_into_textview(tv, mode, generation, Arc::clone(&self.ivars().latest_gen));
+            if let Some(ref sp) = *self.ivars().spinner.borrow() {
+                sp.setHidden(false);
+                unsafe { sp.startAnimation(None) };
+            }
+            if let Some(ref lbl) = *self.ivars().status_lbl.borrow() {
+                lbl.setHidden(false);
+                lbl.setStringValue(&NSString::from_str(mode.loading_badge()));
+                lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            }
+            if let Some(ref rv) = *self.ivars().root_view.borrow() {
+                rv.apply_layout();
+            }
+            spawn_diagnostic_into_textview(
+                tv,
+                self.ivars().spinner.borrow().clone(),
+                self.ivars().status_lbl.borrow().clone(),
+                mode,
+                generation,
+                Arc::clone(&self.ivars().latest_gen),
+            );
         }
 
         #[unsafe(method(toggleTailPause:))]
@@ -489,7 +529,9 @@ impl SampleViewerHandler {
         sv: Retained<NSScrollView>,
         tv: Retained<NSTextView>,
         pause_btn: Option<Retained<NSButton>>,
+        spinner: Option<Retained<NSProgressIndicator>>,
         status_lbl: Option<Retained<NSTextField>>,
+        root_view: Retained<SampleViewerRootView>,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(SampleViewerHandlerIvars {
             mode,
@@ -501,7 +543,9 @@ impl SampleViewerHandler {
             scroll_view: RefCell::new(Some(sv)),
             text_view: RefCell::new(Some(tv)),
             pause_btn: RefCell::new(pause_btn),
+            spinner: RefCell::new(spinner),
             status_lbl: RefCell::new(status_lbl),
+            root_view: RefCell::new(Some(root_view)),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -699,10 +743,14 @@ fn start_live_log_stream_only(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_backfill_and_live_tail(
     pid: i32,
     text_view: Retained<NSTextView>,
     scroll_view: Retained<NSScrollView>,
+    spinner: Option<Retained<NSProgressIndicator>>,
+    status_lbl: Option<Retained<NSTextField>>,
+    root_view: Retained<SampleViewerRootView>,
     generation: u64,
     latest_gen: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
@@ -710,6 +758,9 @@ fn spawn_backfill_and_live_tail(
 ) {
     let tv_raw = Retained::into_raw(text_view.clone()) as usize;
     let sv_raw = Retained::into_raw(scroll_view.clone()) as usize;
+    let sp_raw = spinner.map(|s| Retained::into_raw(s) as usize).unwrap_or(0);
+    let lbl_raw = status_lbl.map(|l| Retained::into_raw(l) as usize).unwrap_or(0);
+    let rv_raw = Retained::into_raw(root_view) as usize;
     let bf_gen = Arc::clone(&latest_gen);
     let bf_alive = Arc::clone(&alive);
     let bf_stream = Arc::clone(&live_stream);
@@ -737,6 +788,9 @@ fn spawn_backfill_and_live_tail(
             pid: i32,
             tv_raw: usize,
             sv_raw: usize,
+            sp_raw: usize,
+            lbl_raw: usize,
+            rv_raw: usize,
             generation: u64,
             latest_gen: Arc<AtomicU64>,
             alive: Arc<AtomicBool>,
@@ -749,11 +803,33 @@ fn spawn_backfill_and_live_tail(
                     unsafe { Retained::from_raw(s.tv_raw as *mut NSTextView).unwrap() };
                 let sv: Retained<NSScrollView> =
                     unsafe { Retained::from_raw(s.sv_raw as *mut NSScrollView).unwrap() };
+                let sp: Option<Retained<NSProgressIndicator>> = if s.sp_raw != 0 {
+                    unsafe { Retained::from_raw(s.sp_raw as *mut NSProgressIndicator) }
+                } else {
+                    None
+                };
+                let lbl: Option<Retained<NSTextField>> = if s.lbl_raw != 0 {
+                    unsafe { Retained::from_raw(s.lbl_raw as *mut NSTextField) }
+                } else {
+                    None
+                };
+                let rv: Retained<SampleViewerRootView> =
+                    unsafe { Retained::from_raw(s.rv_raw as *mut SampleViewerRootView).unwrap() };
                 if !s.alive.load(Ordering::Acquire)
                     || s.generation != s.latest_gen.load(Ordering::Acquire)
                 {
                     return;
                 }
+                if let Some(ref spinner) = sp {
+                    unsafe { spinner.stopAnimation(None) };
+                    spinner.setHidden(true);
+                }
+                if let Some(ref status) = lbl {
+                    status.setHidden(false);
+                    status.setStringValue(&NSString::from_str("● Live"));
+                    status.setTextColor(Some(&NSColor::systemGreenColor()));
+                }
+                rv.apply_layout();
                 start_live_log_stream_only(
                     s.pid,
                     tv,
@@ -777,6 +853,9 @@ fn spawn_backfill_and_live_tail(
             pid,
             tv_raw: tv_raw_stream,
             sv_raw: sv_raw_stream,
+            sp_raw,
+            lbl_raw,
+            rv_raw,
             generation,
             latest_gen: bf_gen,
             alive: bf_alive,
@@ -815,16 +894,22 @@ fn verify_sample_target(key: ProcKey) -> Result<i32, &'static str> {
 
 fn spawn_diagnostic_into_textview(
     text_view: Retained<NSTextView>,
+    spinner: Option<Retained<NSProgressIndicator>>,
+    status_lbl: Option<Retained<NSTextField>>,
     mode: DiagnosticViewerMode,
     generation: u64,
     latest_gen: Arc<AtomicU64>,
 ) {
     let tv_raw = Retained::into_raw(text_view) as usize;
+    let sp_raw = spinner.map(|s| Retained::into_raw(s) as usize).unwrap_or(0);
+    let lbl_raw = status_lbl.map(|l| Retained::into_raw(l) as usize).unwrap_or(0);
     let kind = mode.highlight_kind();
     std::thread::spawn(move || {
         let output = mode.run_blocking();
         struct SampleDone {
             tv_raw: usize,
+            sp_raw: usize,
+            lbl_raw: usize,
             kind: HighlightKind,
             generation: u64,
             latest_gen: Arc<AtomicU64>,
@@ -835,8 +920,25 @@ fn spawn_diagnostic_into_textview(
                 let done = unsafe { Box::from_raw(ctx as *mut SampleDone) };
                 let tv: Retained<NSTextView> =
                     unsafe { Retained::from_raw(done.tv_raw as *mut NSTextView).unwrap() };
+                let sp: Option<Retained<NSProgressIndicator>> = if done.sp_raw != 0 {
+                    unsafe { Retained::from_raw(done.sp_raw as *mut NSProgressIndicator) }
+                } else {
+                    None
+                };
+                let lbl: Option<Retained<NSTextField>> = if done.lbl_raw != 0 {
+                    unsafe { Retained::from_raw(done.lbl_raw as *mut NSTextField) }
+                } else {
+                    None
+                };
                 if done.generation == done.latest_gen.load(Ordering::Acquire) {
                     set_styled_document(&tv, done.kind, &done.text);
+                    if let Some(ref spinner) = sp {
+                        unsafe { spinner.stopAnimation(None) };
+                        spinner.setHidden(true);
+                    }
+                    if let Some(ref status) = lbl {
+                        status.setHidden(true);
+                    }
                 }
             });
         }
@@ -850,6 +952,8 @@ fn spawn_diagnostic_into_textview(
         }
         let boxed = Box::new(SampleDone {
             tv_raw,
+            sp_raw,
+            lbl_raw,
             kind,
             generation,
             latest_gen,
@@ -870,6 +974,7 @@ struct SampleViewerRootIvars {
     text_view: RefCell<Option<Retained<NSTextView>>>,
     refresh_btn: RefCell<Option<Retained<NSButton>>>,
     clear_btn: RefCell<Option<Retained<NSButton>>>,
+    spinner: RefCell<Option<Retained<NSProgressIndicator>>>,
     status_lbl: RefCell<Option<Retained<NSTextField>>>,
     copy_btn: RefCell<Option<Retained<NSButton>>>,
     save_btn: RefCell<Option<Retained<NSButton>>>,
@@ -902,6 +1007,7 @@ impl SampleViewerRootView {
             text_view: RefCell::new(None),
             refresh_btn: RefCell::new(None),
             clear_btn: RefCell::new(None),
+            spinner: RefCell::new(None),
             status_lbl: RefCell::new(None),
             copy_btn: RefCell::new(None),
             save_btn: RefCell::new(None),
@@ -935,14 +1041,27 @@ impl SampleViewerRootView {
         if let Some(ref rb) = *self.ivars().refresh_btn.borrow() {
             rb.setFrame(CGRect::new(CGPoint::new(12.0, 8.0), CGSize::new(left_btn_w, 28.0)));
         }
-        let min_copy_x = if has_clear { 260.0 } else { 112.0 };
+        let min_copy_x = if has_clear { 260.0 } else { 184.0 };
         let copy_x = (w - 196.0).max(min_copy_x);
         if let Some(ref cl) = *self.ivars().clear_btn.borrow() {
             cl.setFrame(CGRect::new(CGPoint::new(118.0, 8.0), CGSize::new(60.0, 28.0)));
         }
+        let status_base_x = if has_clear { 186.0 } else { 108.0 };
+        let mut spinner_visible = false;
+        if let Some(ref sp) = *self.ivars().spinner.borrow() {
+            sp.setFrame(CGRect::new(
+                CGPoint::new(status_base_x, 14.0),
+                CGSize::new(16.0, 16.0),
+            ));
+            spinner_visible = !sp.isHidden();
+        }
         if let Some(ref st) = *self.ivars().status_lbl.borrow() {
-            let sx = 186.0;
-            let sw = (copy_x - sx - 8.0).max(40.0);
+            let sx = if spinner_visible {
+                status_base_x + 22.0
+            } else {
+                status_base_x
+            };
+            let sw = (copy_x - sx - 8.0).max(36.0);
             st.setFrame(CGRect::new(CGPoint::new(sx, 14.0), CGSize::new(sw, 16.0)));
         }
         if let Some(ref cb) = *self.ivars().copy_btn.borrow() {
@@ -1017,8 +1136,352 @@ pub fn open_launchctl_viewer(mtm: MainThreadMarker) -> SampleViewerWindow {
     open_diagnostic_viewer(mtm, DiagnosticViewerMode::LaunchctlServices, "System")
 }
 
+// ---------------------------------------------------------------------------
+// Variation A: Non-Blocking Floating Liquid Glass Capture Progress HUD
+// ---------------------------------------------------------------------------
+
+static NEXT_CAPTURE_HUD_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static ACTIVE_CAPTURE_HUDS: RefCell<Vec<Rc<CaptureProgressHud>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct CaptureHudHandlerIvars {
+    id: u64,
+    target_label: String,
+    expected_secs: Option<f64>,
+    started_at: Instant,
+    child_pid: Arc<AtomicI32>,
+    cancelled: Arc<AtomicBool>,
+    sub_lbl: RefCell<Option<Retained<NSTextField>>>,
+    bar: RefCell<Option<Retained<NSProgressIndicator>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CaptureHudHandlerIvars]
+    struct CaptureHudHandler;
+
+    unsafe impl NSObjectProtocol for CaptureHudHandler {}
+
+    unsafe impl NSWindowDelegate for CaptureHudHandler {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _note: &NSNotification) {
+            self.cancel_and_dismiss();
+        }
+    }
+
+    impl CaptureHudHandler {
+        #[unsafe(method(cancelCapture:))]
+        fn action_cancel(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            self.cancel_and_dismiss();
+        }
+
+        #[unsafe(method(tickProgress:))]
+        fn action_tick(&self, _timer: Option<&NSTimer>) {
+            let elapsed = self.ivars().started_at.elapsed().as_secs_f64();
+            if let Some(exp) = self.ivars().expected_secs {
+                let text = if elapsed < exp {
+                    format!("{} · {:.1}s / {:.0}s", self.ivars().target_label, elapsed, exp)
+                } else {
+                    format!("{} · Finalizing ({:.0}s)…", self.ivars().target_label, elapsed)
+                };
+                if let Some(ref l) = *self.ivars().sub_lbl.borrow() {
+                    l.setStringValue(&NSString::from_str(&text));
+                }
+                if let Some(ref b) = *self.ivars().bar.borrow() {
+                    let pct = ((elapsed / exp) * 95.0).clamp(4.0, 95.0);
+                    b.setDoubleValue(pct);
+                }
+            } else {
+                let secs = elapsed as u64;
+                let time_str = if secs >= 60 {
+                    format!("{}:{:02} elapsed", secs / 60, secs % 60)
+                } else {
+                    format!("{secs}s elapsed")
+                };
+                let text = format!("{} · {time_str}", self.ivars().target_label);
+                if let Some(ref l) = *self.ivars().sub_lbl.borrow() {
+                    l.setStringValue(&NSString::from_str(&text));
+                }
+            }
+        }
+    }
+);
+
+impl CaptureHudHandler {
+    fn new(
+        mtm: MainThreadMarker,
+        id: u64,
+        target_label: String,
+        expected_secs: Option<f64>,
+        child_pid: Arc<AtomicI32>,
+        cancelled: Arc<AtomicBool>,
+        sub_lbl: Retained<NSTextField>,
+        bar: Retained<NSProgressIndicator>,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(CaptureHudHandlerIvars {
+            id,
+            target_label,
+            expected_secs,
+            started_at: Instant::now(),
+            child_pid,
+            cancelled,
+            sub_lbl: RefCell::new(Some(sub_lbl)),
+            bar: RefCell::new(Some(bar)),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn cancel_and_dismiss(&self) {
+        self.ivars().cancelled.store(true, Ordering::Release);
+        let pid = self.ivars().child_pid.load(Ordering::Acquire);
+        if pid > 1 {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        dismiss_capture_hud(self.ivars().id);
+    }
+}
+
+pub struct CaptureProgressHud {
+    pub id: u64,
+    pub panel: Retained<NSPanel>,
+    spinner: Retained<NSProgressIndicator>,
+    bar: Retained<NSProgressIndicator>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    _handler: Retained<CaptureHudHandler>,
+    pub child_pid: Arc<AtomicI32>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl CaptureProgressHud {
+    fn open(
+        mtm: MainThreadMarker,
+        title: &str,
+        target_label: &str,
+        expected_secs: Option<f64>,
+        order_front: bool,
+    ) -> Rc<Self> {
+        let id = NEXT_CAPTURE_HUD_ID.fetch_add(1, Ordering::Relaxed);
+        let active_count = ACTIVE_CAPTURE_HUDS.with(|v| v.borrow().len());
+        let w = 372.0;
+        let h = 92.0;
+        let (x, y) = if let Some(screen) = NSScreen::mainScreen(mtm) {
+            let vf = screen.visibleFrame();
+            (
+                vf.origin.x + vf.size.width - w - 24.0,
+                vf.origin.y + vf.size.height - h - 24.0 - (active_count as f64) * (h + 18.0),
+            )
+        } else {
+            (240.0, 480.0 - (active_count as f64) * (h + 18.0))
+        };
+        let rect = CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::UtilityWindow;
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        panel.setTitle(&NSString::from_str("Activity Progress"));
+        panel.setContentMinSize(CGSize::new(w, h));
+        panel.setContentMaxSize(CGSize::new(w, h));
+        unsafe { panel.setReleasedWhenClosed(false) };
+        panel.setLevel(NSFloatingWindowLevel);
+        panel.setMovableByWindowBackground(true);
+
+        // macOS 26/27 Liquid Glass (`NSGlassEffectView`) with HUDWindow fallback
+        let content_frame = CGRect::new(CGPoint::ZERO, CGSize::new(w, h));
+        let glass_cls = objc2::runtime::AnyClass::get(c"NSGlassEffectView");
+        let (root_for_panel, root): (Retained<NSView>, Retained<NSView>) =
+            if let Some(cls) = glass_cls {
+                let raw_glass: *mut NSView = unsafe {
+                    let alloc: *mut objc2::runtime::AnyObject = msg_send![cls, alloc];
+                    msg_send![alloc, initWithFrame: content_frame]
+                };
+                if let Some(glass_obj) = unsafe { Retained::from_raw(raw_glass) } {
+                    let inner = NSView::initWithFrame(mtm.alloc(), content_frame);
+                    unsafe {
+                        let _: () = msg_send![&*glass_obj, setCornerRadius: 14.0f64];
+                        let _: () = msg_send![&*glass_obj, setStyle: 0isize];
+                        let _: () = msg_send![&*glass_obj, setContentView: &*inner];
+                    }
+                    (glass_obj, inner)
+                } else {
+                    let vfx = NSVisualEffectView::initWithFrame(mtm.alloc(), content_frame);
+                    vfx.setMaterial(NSVisualEffectMaterial::HUDWindow);
+                    vfx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                    vfx.setState(NSVisualEffectState::Active);
+                    let v: Retained<NSView> = Retained::into_super(vfx);
+                    (v.clone(), v)
+                }
+            } else {
+                let vfx = NSVisualEffectView::initWithFrame(mtm.alloc(), content_frame);
+                vfx.setMaterial(NSVisualEffectMaterial::HUDWindow);
+                vfx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                vfx.setState(NSVisualEffectState::Active);
+                let v: Retained<NSView> = Retained::into_super(vfx);
+                (v.clone(), v)
+            };
+
+        let spinner = NSProgressIndicator::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(14.0, 52.0), CGSize::new(16.0, 16.0)),
+        );
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Small);
+        spinner.setIndeterminate(true);
+        unsafe { spinner.startAnimation(None) };
+        root.addSubview(&spinner);
+
+        let title_lbl = NSTextField::labelWithString(&NSString::from_str(title), mtm);
+        title_lbl.setFrame(CGRect::new(CGPoint::new(38.0, 60.0), CGSize::new(244.0, 18.0)));
+        title_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(12.5, unsafe {
+            NSFontWeightSemibold
+        })));
+        title_lbl.setUsesSingleLineMode(true);
+        title_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        title_lbl.setFocusRingType(NSFocusRingType::None);
+        root.addSubview(&title_lbl);
+
+        let init_sub = match expected_secs {
+            Some(d) => format!("{target_label} · 0.0s / {d:.0}s"),
+            None => format!("{target_label} · 0s elapsed"),
+        };
+        let sub_lbl = NSTextField::labelWithString(&NSString::from_str(&init_sub), mtm);
+        sub_lbl.setFrame(CGRect::new(CGPoint::new(38.0, 42.0), CGSize::new(244.0, 15.0)));
+        sub_lbl.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.0, 0.0)));
+        sub_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        sub_lbl.setUsesSingleLineMode(true);
+        sub_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        sub_lbl.setFocusRingType(NSFocusRingType::None);
+        root.addSubview(&sub_lbl);
+
+        let bar = NSProgressIndicator::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(14.0, 14.0), CGSize::new(344.0, 16.0)),
+        );
+        bar.setStyle(NSProgressIndicatorStyle::Bar);
+        bar.setMinValue(0.0);
+        bar.setMaxValue(100.0);
+        if expected_secs.is_some() {
+            bar.setIndeterminate(false);
+            bar.setDoubleValue(4.0);
+        } else {
+            bar.setIndeterminate(true);
+            unsafe { bar.startAnimation(None) };
+        }
+        root.addSubview(&bar);
+
+        let child_pid = Arc::new(AtomicI32::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let handler = CaptureHudHandler::new(
+            mtm,
+            id,
+            target_label.to_string(),
+            expected_secs,
+            Arc::clone(&child_pid),
+            Arc::clone(&cancelled),
+            sub_lbl,
+            bar.clone(),
+        );
+        let h_obj: &objc2::runtime::AnyObject = handler.as_ref();
+
+        let cancel_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Cancel"),
+                Some(h_obj),
+                Some(sel!(cancelCapture:)),
+                mtm,
+            )
+        };
+        cancel_btn.setBezelStyle(NSBezelStyle::Push);
+        cancel_btn.setFrame(CGRect::new(CGPoint::new(290.0, 46.0), CGSize::new(68.0, 28.0)));
+        root.addSubview(&cancel_btn);
+
+        panel.setContentView(Some(&root_for_panel));
+        panel.setDelegate(Some(ProtocolObject::from_ref(&*handler)));
+
+        let timer = if order_front {
+            panel.orderFront(None);
+            let t = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.2,
+                    h_obj,
+                    sel!(tickProgress:),
+                    None,
+                    true,
+                )
+            };
+            Some(t)
+        } else {
+            None
+        };
+
+        let hud = Rc::new(Self {
+            id,
+            panel,
+            spinner,
+            bar,
+            timer: RefCell::new(timer),
+            _handler: handler,
+            child_pid,
+            cancelled,
+        });
+        if order_front {
+            ACTIVE_CAPTURE_HUDS.with(|list| list.borrow_mut().push(Rc::clone(&hud)));
+        }
+        hud
+    }
+
+    fn shutdown(&self) {
+        if let Some(t) = self.timer.borrow_mut().take() {
+            t.invalidate();
+        }
+        unsafe {
+            self.spinner.stopAnimation(None);
+            self.bar.stopAnimation(None);
+        }
+        self.panel.setDelegate(None);
+        self.panel.orderOut(None);
+    }
+}
+
+impl Drop for CaptureProgressHud {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn dismiss_capture_hud(id: u64) {
+    let removed: Option<Rc<CaptureProgressHud>> = ACTIVE_CAPTURE_HUDS.with(|list| {
+        let mut v = list.borrow_mut();
+        v.iter().position(|h| h.id == id).map(|i| v.remove(i))
+    });
+    if let Some(h) = removed {
+        h.shutdown();
+    }
+}
+
+#[cfg(feature = "ui-fuzzer")]
+pub fn open_capture_hud_for_test(mtm: MainThreadMarker) -> Rc<CaptureProgressHud> {
+    CaptureProgressHud::open(
+        mtm,
+        "Recording Time Profiler…",
+        "Cyberpunk 2077 (83298)",
+        Some(10.0),
+        false,
+    )
+}
+
 /// Records a `.trace` using the chosen Xcode Instruments template via `/usr/bin/xctrace`
-/// and opens it directly in Instruments.
+/// with a non-blocking floating Liquid Glass progress HUD, and opens it in Instruments.
 pub fn record_instruments_for_target(
     mtm: MainThreadMarker,
     key: ProcKey,
@@ -1054,14 +1517,35 @@ pub fn record_instruments_for_target(
         return;
     }
 
+    let hud = CaptureProgressHud::open(
+        mtm,
+        &format!("Recording {}…", template.template_name()),
+        &format!("{name} ({})", key.pid()),
+        Some(template.duration_secs()),
+        true,
+    );
+    let hud_id = hud.id;
+    let child_pid = Arc::clone(&hud.child_pid);
+    let cancelled = Arc::clone(&hud.cancelled);
     let proc_name = name.to_string();
     let tpl_name = template.template_name();
+
     std::thread::spawn(move || {
         let res = match verify_sample_target(key) {
-            Ok(pid) => run_xctrace_profile_command(pid, template, &out_path).map(|()| out_path),
+            Ok(pid) => run_xctrace_profile_cancellable(
+                pid,
+                template,
+                &out_path,
+                &child_pid,
+                &cancelled,
+            )
+            .map(|()| out_path),
             Err(msg) => Err(msg.to_string()),
         };
+        let was_cancelled = cancelled.load(Ordering::Acquire);
         dispatch_diagnostic_open_or_reveal(
+            hud_id,
+            was_cancelled,
             format!("Instruments {tpl_name} Failed ({proc_name})"),
             res,
         );
@@ -1069,16 +1553,24 @@ pub fn record_instruments_for_target(
 }
 
 fn dispatch_diagnostic_open_or_reveal(
+    hud_id: u64,
+    was_cancelled: bool,
     error_title: String,
     result: Result<std::path::PathBuf, String>,
 ) {
     struct OpenResult {
+        hud_id: u64,
+        was_cancelled: bool,
         error_title: String,
         result: Result<std::path::PathBuf, String>,
     }
     extern "C" fn on_open_done(ctx: *mut std::ffi::c_void) {
         objc2::rc::autoreleasepool(|_| {
             let done = unsafe { Box::from_raw(ctx as *mut OpenResult) };
+            dismiss_capture_hud(done.hud_id);
+            if done.was_cancelled {
+                return;
+            }
             match done.result {
                 Ok(path) => {
                     if path.exists() {
@@ -1112,6 +1604,8 @@ fn dispatch_diagnostic_open_or_reveal(
         );
     }
     let boxed = Box::new(OpenResult {
+        hud_id,
+        was_cancelled,
         error_title,
         result,
     });
@@ -1145,7 +1639,7 @@ fn open_diagnostic_viewer(
     );
     panel.setTitle(&NSString::from_str(&mode.window_title(name)));
     let is_live_logs = matches!(mode, DiagnosticViewerMode::RecentLogs(_));
-    panel.setContentMinSize(CGSize::new(if is_live_logs { 460.0 } else { 360.0 }, 240.0));
+    panel.setContentMinSize(CGSize::new(if is_live_logs { 460.0 } else { 380.0 }, 240.0));
     unsafe { panel.setReleasedWhenClosed(false) };
 
     let root = SampleViewerRootView::new(mtm, CGRect::new(CGPoint::ZERO, rect.size));
@@ -1174,21 +1668,28 @@ fn open_diagnostic_viewer(
     let alive = Arc::new(AtomicBool::new(true));
     let live_stream: Arc<Mutex<Option<LogStreamHandle>>> = Arc::new(Mutex::new(None));
 
-    let status_lbl = if is_live_logs {
-        let l = NSTextField::labelWithString(&NSString::from_str("● Live"), mtm);
-        l.setFont(Some(&NSFont::systemFontOfSize_weight(11.0, unsafe {
-            NSFontWeightSemibold
-        })));
-        l.setTextColor(Some(&NSColor::systemGreenColor()));
-        l.setAlignment(NSTextAlignment::Left);
-        l.setUsesSingleLineMode(true);
-        l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        l.setFocusRingType(NSFocusRingType::None);
-        root.addSubview(&l);
-        Some(l)
-    } else {
-        None
-    };
+    // Inline native spinning indicator + concise status label while loading
+    let spinner = NSProgressIndicator::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(108.0, 14.0), CGSize::new(16.0, 16.0)),
+    );
+    spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+    spinner.setControlSize(NSControlSize::Small);
+    spinner.setIndeterminate(true);
+    spinner.setDisplayedWhenStopped(false);
+    unsafe { spinner.startAnimation(None) };
+    root.addSubview(&spinner);
+
+    let status_lbl = NSTextField::labelWithString(&NSString::from_str(mode.loading_badge()), mtm);
+    status_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(11.0, unsafe {
+        NSFontWeightSemibold
+    })));
+    status_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    status_lbl.setAlignment(NSTextAlignment::Left);
+    status_lbl.setUsesSingleLineMode(true);
+    status_lbl.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    status_lbl.setFocusRingType(NSFocusRingType::None);
+    root.addSubview(&status_lbl);
 
     let handler = SampleViewerHandler::new(
         mtm,
@@ -1200,7 +1701,9 @@ fn open_diagnostic_viewer(
         scroll.clone(),
         text_view.clone(),
         None,
-        status_lbl.clone(),
+        Some(spinner.clone()),
+        Some(status_lbl.clone()),
+        root.clone(),
     );
     let h_obj: &objc2::runtime::AnyObject = handler.as_ref();
 
@@ -1236,7 +1739,8 @@ fn open_diagnostic_viewer(
     *root.ivars().text_view.borrow_mut() = Some(text_view.clone());
     *root.ivars().refresh_btn.borrow_mut() = Some(left_btn);
     *root.ivars().clear_btn.borrow_mut() = clear_btn;
-    *root.ivars().status_lbl.borrow_mut() = status_lbl;
+    *root.ivars().spinner.borrow_mut() = Some(spinner.clone());
+    *root.ivars().status_lbl.borrow_mut() = Some(status_lbl.clone());
     *root.ivars().copy_btn.borrow_mut() = Some(copy_btn);
     *root.ivars().save_btn.borrow_mut() = Some(save_btn);
     root.apply_layout();
@@ -1250,13 +1754,23 @@ fn open_diagnostic_viewer(
             key.pid(),
             text_view,
             scroll,
+            Some(spinner),
+            Some(status_lbl),
+            root,
             1,
             latest_gen,
             alive,
             live_stream,
         );
     } else {
-        spawn_diagnostic_into_textview(text_view, mode, 1, latest_gen);
+        spawn_diagnostic_into_textview(
+            text_view,
+            Some(spinner),
+            Some(status_lbl),
+            mode,
+            1,
+            latest_gen,
+        );
     }
     SampleViewerWindow { panel, handler }
 }
@@ -1288,13 +1802,28 @@ pub fn capture_memgraph_for_target(mtm: MainThreadMarker, key: ProcKey, name: &s
         return;
     }
 
+    let hud = CaptureProgressHud::open(
+        mtm,
+        "Capturing Memory Graph…",
+        &format!("{name} ({})", key.pid()),
+        None,
+        true,
+    );
+    let hud_id = hud.id;
+    let child_pid = Arc::clone(&hud.child_pid);
+    let cancelled = Arc::clone(&hud.cancelled);
     let proc_name = name.to_string();
+
     std::thread::spawn(move || {
         let res = match verify_sample_target(key) {
-            Ok(pid) => run_memgraph_capture_command(pid, &out_path).map(|_| out_path),
+            Ok(pid) => run_memgraph_capture_cancellable(pid, &out_path, &child_pid, &cancelled)
+                .map(|_| out_path),
             Err(msg) => Err(msg.to_string()),
         };
+        let was_cancelled = cancelled.load(Ordering::Acquire);
         dispatch_diagnostic_completion(
+            hud_id,
+            was_cancelled,
             format!("Memory Graph Failed ({proc_name})"),
             res.map(Some),
         );
@@ -1302,16 +1831,24 @@ pub fn capture_memgraph_for_target(mtm: MainThreadMarker, key: ProcKey, name: &s
 }
 
 fn dispatch_diagnostic_completion(
+    hud_id: u64,
+    was_cancelled: bool,
     error_title: String,
     result: Result<Option<std::path::PathBuf>, String>,
 ) {
     struct DiagResult {
+        hud_id: u64,
+        was_cancelled: bool,
         error_title: String,
         result: Result<Option<std::path::PathBuf>, String>,
     }
     extern "C" fn on_diag_done(ctx: *mut std::ffi::c_void) {
         objc2::rc::autoreleasepool(|_| {
             let done = unsafe { Box::from_raw(ctx as *mut DiagResult) };
+            dismiss_capture_hud(done.hud_id);
+            if done.was_cancelled {
+                return;
+            }
             match done.result {
                 Ok(Some(path)) => {
                     if path.exists() {
@@ -1341,6 +1878,8 @@ fn dispatch_diagnostic_completion(
         );
     }
     let boxed = Box::new(DiagResult {
+        hud_id,
+        was_cancelled,
         error_title,
         result,
     });
@@ -1419,15 +1958,27 @@ pub fn run_diagnostics_dialog(mtm: MainThreadMarker, kind: DiagnosticKind) {
         return;
     }
 
+    let (hud_title, hud_target, expected_secs) = match kind {
+        DiagnosticKind::Spindump => ("Running System-Wide Spindump…", "All processes", Some(5.0)),
+        DiagnosticKind::Tailspin => ("Capturing Tailspin Trace…", "Kernel flight recorder", None),
+        DiagnosticKind::SystemDiagnostics => ("Running System Diagnostics…", "sysdiagnose (1–3 min)", None),
+        DiagnosticKind::SpotlightDiagnostics => ("Running Spotlight Diagnostics…", "mddiagnose", None),
+    };
+    let hud = CaptureProgressHud::open(mtm, hud_title, hud_target, expected_secs, true);
+    let hud_id = hud.id;
+    let child_pid = Arc::clone(&hud.child_pid);
+    let cancelled = Arc::clone(&hud.cancelled);
+
     let err_title = format!("{} Failed", spec.title.trim_end_matches('?'));
     let reveal_path = spec.reveal_path;
     std::thread::spawn(move || {
-        let out = Command::new("/usr/bin/osascript").args(&args).output();
+        let out = run_command_cancellable("/usr/bin/osascript", &args, &child_pid, &cancelled);
+        let was_cancelled = cancelled.load(Ordering::Acquire);
         let res = match out {
             Ok(o) if o.status.success() => Ok(reveal_path),
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                if is_osascript_user_canceled(&stderr) {
+                if was_cancelled || is_osascript_user_canceled(&stderr) {
                     Ok(None)
                 } else {
                     let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -1441,9 +1992,13 @@ pub fn run_diagnostics_dialog(mtm: MainThreadMarker, kind: DiagnosticKind) {
                     Err(detail)
                 }
             }
+            Err(e) if was_cancelled => {
+                let _ = e;
+                Ok(None)
+            }
             Err(e) => Err(format!("Failed to launch /usr/bin/osascript: {e}")),
         };
-        dispatch_diagnostic_completion(err_title, res);
+        dispatch_diagnostic_completion(hud_id, was_cancelled, err_title, res);
     });
 }
 

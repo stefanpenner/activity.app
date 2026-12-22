@@ -1980,6 +1980,29 @@ fn verify_all_window_layouts(mtm: MainThreadMarker, wd: &Watchdog) {
         }
     }
 
+    // 5. Floating Liquid Glass Capture Progress HUD
+    wd.tick("phase4: capture progress hud layout");
+    let capture_hud = crate::ui::actions::open_capture_hud_for_test(mtm);
+    if let Some(root_v) = capture_hud.panel.contentView() {
+        root_v.layoutSubtreeIfNeeded();
+        let target_v: Retained<NSView> = unsafe {
+            let has_cv: bool = msg_send![&*root_v, respondsToSelector: sel!(contentView)];
+            if has_cv {
+                let inner: Option<Retained<NSView>> = msg_send![&*root_v, contentView];
+                inner.unwrap_or(root_v)
+            } else {
+                root_v
+            }
+        };
+        assert_eq!(
+            target_v.subviews().count(),
+            5,
+            "[CaptureProgressHud] expected 5 HUD subviews (spinner, title, subtitle, bar, cancel)"
+        );
+        assert_container_layout_clean(&target_v, "CaptureProgressHud 372x92");
+    }
+    drop(capture_hud);
+
     ctrl.fuzz_close_aux_windows();
     ctrl.fuzz_teardown();
 }

@@ -700,6 +700,13 @@ impl InstrumentsTemplate {
         }
     }
 
+    pub fn duration_secs(self) -> f64 {
+        match self {
+            Self::MetalSystemTrace | Self::SystemTrace => 5.0,
+            _ => 10.0,
+        }
+    }
+
     pub fn duration_flag(self) -> &'static str {
         match self {
             Self::MetalSystemTrace | Self::SystemTrace => "5s",
@@ -752,6 +759,115 @@ pub fn build_xctrace_record_args(
         out_str.to_string(),
         "--quiet".to_string(),
     ])
+}
+
+/// Runs a command with a shared `child_pid` slot so a UI Cancel button can terminate
+/// the subprocess cleanly (`SIGTERM` -> `SIGKILL`) while `wait_with_output()` reaps it.
+pub fn run_command_cancellable(
+    program: &str,
+    args: &[String],
+    child_pid_slot: &std::sync::Arc<std::sync::atomic::AtomicI32>,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "Cancelled by user",
+        ));
+    }
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id() as i32;
+    child_pid_slot.store(pid, Ordering::Release);
+    if cancelled.load(Ordering::Acquire) && pid > 1 {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let out = child.wait_with_output();
+    child_pid_slot.store(0, Ordering::Release);
+    out
+}
+
+/// Records a `.trace` bundle for the chosen Instruments template via `/usr/bin/xctrace`
+/// with cancellation support via `child_pid_slot` + `cancelled`.
+pub fn run_xctrace_profile_cancellable(
+    pid: i32,
+    template: InstrumentsTemplate,
+    out_path: &std::path::Path,
+    child_pid_slot: &std::sync::Arc<std::sync::atomic::AtomicI32>,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    let args = build_xctrace_record_args(pid, template, out_path).map_err(|e| e.to_string())?;
+    let output = run_command_cancellable("/usr/bin/xctrace", &args, child_pid_slot, cancelled)
+        .map_err(|e| format!("Failed to launch /usr/bin/xctrace: {e}"))?;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = std::fs::remove_dir_all(out_path);
+        return Err("Cancelled".to_string());
+    }
+    if output.status.success() && out_path.exists() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("xctrace exited with status {}", output.status)
+        };
+        Err(detail)
+    }
+}
+
+/// Captures an Xcode-compatible `.memgraph` snapshot with cancellation support.
+pub fn run_memgraph_capture_cancellable(
+    pid: i32,
+    out_path: &std::path::Path,
+    child_pid_slot: &std::sync::Arc<std::sync::atomic::AtomicI32>,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
+    let out_str = out_path
+        .to_str()
+        .ok_or_else(|| "Output path is not valid UTF-8.".to_string())?;
+    let args = vec![
+        "--forkCorpse".to_string(),
+        format!("--outputGraph={out_str}"),
+        pid.to_string(),
+    ];
+    let output = run_command_cancellable("/usr/bin/leaks", &args, child_pid_slot, cancelled)
+        .map_err(|e| format!("Failed to launch /usr/bin/leaks: {e}"))?;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = std::fs::remove_file(out_path);
+        return Err("Cancelled".to_string());
+    }
+    if out_path.exists() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if stdout.is_empty() {
+            format!("Saved memory graph to {out_str}")
+        } else {
+            stdout
+        })
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exited with status {}", output.status)
+        };
+        Err(detail)
+    }
 }
 
 /// Records a `.trace` bundle for the chosen Instruments template via `/usr/bin/xctrace`.

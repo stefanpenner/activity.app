@@ -2,6 +2,13 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.8] - 2026-12-22
+
+### Added
+- **Floating Liquid Glass Capture Progress HUD (`CaptureProgressHud`)**: Non-blocking `NSGlassEffectView` floating panel shown during `Profile in Instruments`, `Memory Graph (.memgraph)`, `Spindump`, `Tailspin`, `System Diagnostics`, and `Spotlight Diagnostics` captures — displaying a native spinner, live elapsed/countdown timer, determinate/indeterminate progress bar, and a working `Cancel` button that terminates and reaps the subprocess.
+- **Inline Diagnostic Viewer Loading Spinner**: Added a native spinning `NSProgressIndicator` and status badge right inside the footer bar of diagnostic text viewers (`Sample`, `Network Quality`, `Footprint`, `Heap`, `Codesign`, `Listening Ports`, `Power Assertions`, `LaunchAgents`, and `Unified Logs` initial load) that hides cleanly the instant results arrive.
+- **Layout Regression Coverage**: Extended Phase 4 of the headless AppKit UI fuzzer to verify zero-overlap bounds inside `CaptureProgressHud` and inline viewer spinners.
+
 ## [0.1.7] - 2026-12-22
 
 ### Added
