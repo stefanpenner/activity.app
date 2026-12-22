@@ -1,41 +1,89 @@
 //! Zero-link-dependency runtime loader for Sparkle 2 (`Sparkle.framework`).
 //!
 //! When running inside a bundled `Activity.app` that embeds
-//! `Contents/Frameworks/Sparkle.framework`, loads `Sparkle` via `dlopen` after Frame 1
-//! (so startup latency is never impacted) and instantiates `SPUStandardUpdaterController`.
-//! When running via `cargo run`, `cargo test`, or headless fuzzing without the framework,
-//! degrades cleanly to a no-op with zero overhead.
+//! `Contents/Frameworks/Sparkle.framework` and configures a live `SUFeedURL` +
+//! `SUPublicEDKey` in `Info.plist`, loads `Sparkle.framework` via `NSBundle`
+//! after Frame 1 (so startup latency is never impacted) and instantiates
+//! `SPUStandardUpdaterController`. When running via `cargo run`, `cargo test`,
+//! or headless fuzzing without the framework, degrades cleanly to a no-op.
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
 use objc2::msg_send;
-use objc2_foundation::NSBundle;
-use std::ffi::CString;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2_foundation::{NSBundle, NSString};
+use std::path::PathBuf;
+
+const ED_KEY_PLACEHOLDER: &str = "ACTIVITY_APP_SPARKLE_PUBLIC_ED_KEY_PLACEHOLDER";
+
+fn plist_string(bundle: &NSBundle, key: &str) -> Option<String> {
+    let key_ns = NSString::from_str(key);
+    let val: Option<Retained<AnyObject>> =
+        unsafe { msg_send![bundle, objectForInfoDictionaryKey: &*key_ns] };
+    let val = val?;
+    let cls = AnyClass::get(c"NSString")?;
+    let is_str: Bool = unsafe { msg_send![&*val, isKindOfClass: cls] };
+    if !is_str.as_bool() {
+        return None;
+    }
+    let ns_str: &NSString = unsafe { &*(Retained::as_ptr(&val) as *const NSString) };
+    Some(ns_str.to_string())
+}
+
+fn is_valid_feed_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://")
+        && trimmed.len() > "https://a.b".len()
+        && !trimmed.contains('<')
+        && !trimmed.contains('>')
+}
+
+fn is_live_ed_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    !trimmed.is_empty()
+        && trimmed != ED_KEY_PLACEHOLDER
+        && !trimmed.starts_with("PLACEHOLDER")
+        && !trimmed.contains('<')
+}
 
 pub struct SparkleUpdater {
     controller: Option<Retained<AnyObject>>,
 }
 
 impl SparkleUpdater {
-    /// Attempts to load `Sparkle.framework` from `Contents/Frameworks/` and start
-    /// `SPUStandardUpdaterController`. Returns a no-op updater if not bundled.
+    /// Attempts to load `Sparkle.framework` from `Contents/Frameworks/` via `NSBundle`
+    /// and start `SPUStandardUpdaterController` when both `SUFeedURL` and a live
+    /// `SUPublicEDKey` are present in `Info.plist`. Returns a no-op updater otherwise.
     pub fn start_if_bundled() -> Self {
         let bundle = NSBundle::mainBundle();
-        let Some(fw_dir) = bundle.privateFrameworksPath() else {
-            return Self { controller: None };
-        };
-        let dylib_path = format!("{}/Sparkle.framework/Sparkle", fw_dir);
-        if !std::path::Path::new(&dylib_path).exists() {
-            return Self { controller: None };
-        }
-        let Ok(c_path) = CString::new(dylib_path) else {
-            return Self { controller: None };
-        };
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
+        if plist_string(&bundle, "SUFeedURL")
+            .filter(|u| is_valid_feed_url(u))
+            .is_none()
+        {
             return Self { controller: None };
         }
-        let Some(cls) = AnyClass::get(c"SPUStandardUpdaterController") else {
+        if plist_string(&bundle, "SUPublicEDKey")
+            .filter(|k| is_live_ed_key(k))
+            .is_none()
+        {
+            return Self { controller: None };
+        }
+
+        let mut spu_cls = AnyClass::get(c"SPUStandardUpdaterController");
+        if spu_cls.is_none() {
+            if let Some(fw_dir) = bundle.privateFrameworksPath() {
+                let sparkle_fw = PathBuf::from(fw_dir.to_string()).join("Sparkle.framework");
+                if sparkle_fw.exists() {
+                    let path_ns = NSString::from_str(&sparkle_fw.to_string_lossy());
+                    if let Some(sp_bundle) = NSBundle::bundleWithPath(&path_ns) {
+                        if unsafe { sp_bundle.load() } {
+                            spu_cls = AnyClass::get(c"SPUStandardUpdaterController");
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(cls) = spu_cls else {
             return Self { controller: None };
         };
         let raw: *mut AnyObject = unsafe {
@@ -45,7 +93,7 @@ impl SparkleUpdater {
             }
             msg_send![
                 alloc,
-                initWithStartingUpdater: true,
+                initWithStartingUpdater: Bool::YES,
                 updaterDelegate: std::ptr::null::<AnyObject>(),
                 userDriverDelegate: std::ptr::null::<AnyObject>()
             ]
