@@ -20,6 +20,7 @@ use crate::format::{format_bytes_mem, format_bytes_si, format_cpu_time};
 use crate::model::{
     ColumnId, ProcessObservation, ProcessRow, ProcessSnapshot, SystemSnapshot, TabKind,
 };
+use crate::sampler::MainCallbackGate;
 use crate::sys::SampleMask;
 use crate::tcb::identity::ProcKey;
 use crate::tcb::view_state::{FreezeToken, ProcLifecycle, TableDiff, TreeState};
@@ -44,8 +45,9 @@ use objc2_foundation::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
 // Stable Retained Objective-C Outline Item (Immutable ProcKey Identity)
@@ -316,6 +318,7 @@ pub struct TableState {
     pub items_by_key: HashMap<ProcKey, Retained<ProcessItem>>,
     pub selected_keys: Vec<ProcKey>,
     pub icon_cache: HashMap<String, Retained<NSImage>>,
+    pub pending_icons: HashSet<String>,
     pub menu_freeze_token: Option<FreezeToken>,
     pub menu_targets: Vec<ActionTarget>,
     pub label_color: Retained<NSColor>,
@@ -327,8 +330,10 @@ pub struct TableState {
     /// Mutated step-by-step in exact lockstep with `removeItems`/`moveItem`/`insertItems`.
     presentation_roots: Vec<ProcKey>,
     presentation_is_hier: bool,
-    /// Exact rendered presentation hash per visible `ProcKey` (formatted strings + lifecycle + dim + icon).
-    last_exact_row_hashes: HashMap<ProcKey, u64>,
+    /// Exact per-cell presentation fingerprints `(row_meta_hash, col_hashes)` per visible `ProcKey`.
+    /// Allows surgical single-cell (`frameOfCellAtColumn_row`) invalidation instead of repainting
+    /// all 10 columns when only `% CPU` changed!
+    last_exact_cell_hashes: HashMap<ProcKey, (u64, Vec<u64>)>,
     /// Instrumentation counters for mechanical zero-flicker regression tests.
     pub full_reload_count: u64,
     pub last_full_reload_reason: &'static str,
@@ -360,6 +365,7 @@ impl TableState {
             items_by_key: HashMap::with_capacity(768),
             selected_keys: Vec::new(),
             icon_cache: HashMap::new(),
+            pending_icons: HashSet::new(),
             menu_freeze_token: None,
             menu_targets: Vec::new(),
             label_color: NSColor::labelColor(),
@@ -369,7 +375,7 @@ impl TableState {
             needs_full_reload: true,
             presentation_roots: Vec::new(),
             presentation_is_hier: false,
-            last_exact_row_hashes: HashMap::new(),
+            last_exact_cell_hashes: HashMap::new(),
             full_reload_count: 0,
             last_full_reload_reason: "none",
             incremental_update_count: 0,
@@ -661,6 +667,48 @@ fn load_16pt_bundle_icon_unlocked(bundle_path: &str) -> Retained<NSImage> {
     })
 }
 
+unsafe extern "C" {
+    fn dispatch_get_global_queue(identifier: libc::c_long, flags: libc::c_ulong) -> *mut c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+}
+
+const QOS_CLASS_USER_INITIATED: libc::c_long = 0x19;
+
+struct AsyncIconJob {
+    bundle_path: String,
+    ready_icons: Arc<Mutex<Vec<(String, usize)>>>,
+    gate: Arc<MainCallbackGate>,
+}
+
+extern "C" fn load_icon_worker(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let job = unsafe { Box::from_raw(ctx as *mut AsyncIconJob) };
+    let img = load_16pt_bundle_icon_unlocked(&job.bundle_path);
+    let raw = Retained::into_raw(img) as usize;
+    let should_notify = if let Ok(mut q) = job.ready_icons.lock() {
+        q.push((job.bundle_path, raw));
+        true
+    } else {
+        unsafe {
+            drop(Retained::from_raw(raw as *mut NSImage));
+        }
+        false
+    };
+    if should_notify {
+        job.gate.enqueue_on_main_queue();
+    }
+}
+
+extern "C" fn icon_ready_on_main(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let del = unsafe { &*(ctx as *const ProcessTableDelegate) };
+    del.drain_ready_icons_on_main();
+}
+
 // ---------------------------------------------------------------------------
 // NSOutlineView DataSource & Delegate
 // ---------------------------------------------------------------------------
@@ -670,6 +718,25 @@ pub struct TableDelegateIvars {
     pub in_reload_depth: Cell<usize>,
     pub outline_ref: RefCell<Option<Retained<NSOutlineView>>>,
     pub controller_target: Cell<*const AnyObject>,
+    ready_icons: Arc<Mutex<Vec<(String, usize)>>>,
+    icon_gate: RefCell<Option<Arc<MainCallbackGate>>>,
+}
+
+impl Drop for TableDelegateIvars {
+    fn drop(&mut self) {
+        if let Some(gate) = self.icon_gate.borrow_mut().take() {
+            gate.invalidate();
+        }
+        if let Ok(mut q) = self.ready_icons.lock() {
+            for (_, raw) in q.drain(..) {
+                if raw != 0 {
+                    unsafe {
+                        drop(Retained::from_raw(raw as *mut NSImage));
+                    }
+                }
+            }
+        }
+    }
 }
 
 define_class!(
@@ -738,9 +805,9 @@ define_class!(
             };
             let key = pi.key();
 
-            // Read state & drop borrow BEFORE any AppKit icon lookup!
-            let (col, cached_icon, uncached_bundle, color) = {
-                let st = self.ivars().state.borrow();
+            // Read state & drop borrow BEFORE any AppKit/GCD call!
+            let (col, cached_icon, spawn_bundle, color) = {
+                let mut st = self.ivars().state.borrow_mut();
                 let Some(col) = st.resolve_col_id(col_obj) else {
                     return;
                 };
@@ -760,8 +827,10 @@ define_class!(
                     if let Some(bp) = app_bundle_path(exe_opt.as_deref()) {
                         if let Some(img) = st.icon_cache.get(bp) {
                             (Some(img.clone()), None)
-                        } else {
+                        } else if st.pending_icons.insert(bp.to_string()) {
                             (None, Some(bp.to_string()))
+                        } else {
+                            (None, None)
                         }
                     } else {
                         (None, None)
@@ -777,19 +846,31 @@ define_class!(
                 (col, cached_ic, miss_bundle, c)
             };
 
-            let icon = match (cached_icon, uncached_bundle) {
-                (Some(img), _) => Some(img),
-                (None, Some(bp)) => {
+            // Zero-blocking Frame-1 async bundle icon fetch on USER_INITIATED GCD queue!
+            // Never blocks main thread on synchronous `iconservicesagent` XPC round-trips.
+            if let Some(bp) = spawn_bundle {
+                let gate_opt = self.ivars().icon_gate.borrow().clone();
+                if let Some(gate) = gate_opt {
+                    let job = Box::new(AsyncIconJob {
+                        bundle_path: bp,
+                        ready_icons: Arc::clone(&self.ivars().ready_icons),
+                        gate,
+                    });
+                    let q = unsafe { dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) };
+                    unsafe {
+                        dispatch_async_f(q, Box::into_raw(job).cast(), load_icon_worker);
+                    }
+                } else {
                     let img = load_16pt_bundle_icon_unlocked(&bp);
-                    self.ivars().state.borrow_mut().cache_icon(bp, img.clone());
-                    Some(img)
+                    let mut st = self.ivars().state.borrow_mut();
+                    st.pending_icons.remove(&bp);
+                    st.cache_icon(bp, img);
                 }
-                (None, None) => None,
-            };
+            }
 
             if col == ColumnId::ProcessName {
                 if let Some(pcell) = cell.downcast_ref::<ProcessNameCell>() {
-                    pcell.set_row_icon(icon.as_deref());
+                    pcell.set_row_icon(cached_icon.as_deref());
                 }
             }
             if let Some(tfc) = cell.downcast_ref::<NSTextFieldCell>() {
@@ -946,8 +1027,49 @@ impl ProcessTableDelegate {
             in_reload_depth: Cell::new(0),
             outline_ref: RefCell::new(None),
             controller_target: Cell::new(controller_target),
+            ready_icons: Arc::new(Mutex::new(Vec::new())),
+            icon_gate: RefCell::new(None),
         });
-        unsafe { msg_send![super(this), init] }
+        let obj: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let gate = unsafe {
+            MainCallbackGate::new(icon_ready_on_main, (&*obj as *const Self) as *mut c_void)
+        };
+        *obj.ivars().icon_gate.borrow_mut() = Some(gate);
+        obj
+    }
+
+    fn drain_ready_icons_on_main(&self) {
+        let items: Vec<(String, usize)> = match self.ivars().ready_icons.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            for (bp, raw) in items {
+                st.pending_icons.remove(&bp);
+                if raw != 0 {
+                    if let Some(img) = unsafe { Retained::from_raw(raw as *mut NSImage) } {
+                        st.cache_icon(bp, img);
+                    }
+                }
+            }
+        }
+        // Surgically repaint ONLY Column 0 (Process Name icon cell) of visible rows!
+        if let Some(ov) = self.ivars().outline_ref.borrow().clone() {
+            let vis = ov.rowsInRect(ov.visibleRect());
+            let n_rows = ov.numberOfRows();
+            let n_cols = ov.numberOfColumns();
+            if n_cols > 0 && vis.length > 0 {
+                let end = (vis.location + vis.length).min(n_rows.max(0) as usize);
+                for r in vis.location..end {
+                    let rect = ov.frameOfCellAtColumn_row(0, r as isize);
+                    ov.setNeedsDisplayInRect(rect);
+                }
+            }
+        }
     }
 
     fn child_of_item_impl(&self, index: isize, item: Option<&AnyObject>) -> Retained<AnyObject> {
@@ -1145,6 +1267,9 @@ impl ProcessTable {
     }
 
     pub fn detach_delegates(&self) {
+        if let Some(gate) = self.delegate.ivars().icon_gate.borrow_mut().take() {
+            gate.invalidate();
+        }
         self.delegate.ivars().controller_target.set(std::ptr::null());
         unsafe {
             self.outline.setDataSource(None);
@@ -1210,7 +1335,7 @@ impl ProcessTable {
             let (sc, asc) = Prefs::load_sort(tab);
             st.sort_col = sc;
             st.sort_asc = asc;
-            st.last_exact_row_hashes.clear();
+            st.last_exact_cell_hashes.clear();
             st.needs_full_reload = true;
         }
         self.rebuild_columns(mtm, controller_target);
@@ -1234,7 +1359,7 @@ impl ProcessTable {
             }
             let tab = st.tab;
             let cols = st.columns.clone();
-            st.last_exact_row_hashes.clear();
+            st.last_exact_cell_hashes.clear();
             st.needs_full_reload = true;
             Prefs::save_columns(tab, &cols);
         }
@@ -1263,7 +1388,7 @@ impl ProcessTable {
                     }
                 }
             }
-            st.last_exact_row_hashes.clear();
+            st.last_exact_cell_hashes.clear();
             st.needs_full_reload = true;
             st.show_deltas
         };
@@ -1514,12 +1639,14 @@ impl ProcessTable {
         self.delegate.ivars().state.borrow_mut().selected_keys = surviving_keys;
     }
 
-    /// Computes visible rows whose exact rendered presentation changed since last draw
-    /// and updates `st.last_exact_row_hashes`.
-    fn collect_dirty_visible_rows(
+    /// Computes visible cells whose exact rendered presentation changed since last draw
+    /// and updates `st.last_exact_cell_hashes`.
+    /// Returns `(row_index, None)` when the whole row changed (new row / lifecycle / icon)
+    /// or `(row_index, Some(changed_col_indices))` for surgical per-cell invalidation.
+    fn collect_dirty_visible_cells(
         st: &mut TableState,
         visible_range: objc2_foundation::NSRange,
-    ) -> Vec<isize> {
+    ) -> Vec<(isize, Option<Vec<isize>>)> {
         let mut dirty = Vec::new();
         if visible_range.length == 0 {
             return dirty;
@@ -1536,16 +1663,34 @@ impl ProcessTable {
         let keys: Vec<(usize, ProcKey)> = (visible_range.location..end)
             .map(|i| (i, st.tree.visible_rows()[i].key))
             .collect();
-        let mut updates = Vec::new();
+        let mut updates: Vec<(ProcKey, u64, Vec<u64>)> = Vec::new();
         for (r_idx, key) in keys {
-            let h = hash_visible_row_exact(st, key, &cols);
-            if st.last_exact_row_hashes.get(&key).copied() != Some(h) {
-                updates.push((key, h));
-                dirty.push(r_idx as isize);
+            let (meta_h, col_hashes) = hash_visible_cells_exact(st, key, &cols);
+            match st.last_exact_cell_hashes.get(&key) {
+                Some((prev_meta, prev_cols))
+                    if *prev_meta == meta_h && prev_cols.len() == col_hashes.len() =>
+                {
+                    let mut changed_cols = Vec::new();
+                    for (c_idx, (&old_h, &new_h)) in
+                        prev_cols.iter().zip(col_hashes.iter()).enumerate()
+                    {
+                        if old_h != new_h {
+                            changed_cols.push(c_idx as isize);
+                        }
+                    }
+                    if !changed_cols.is_empty() {
+                        updates.push((key, meta_h, col_hashes));
+                        dirty.push((r_idx as isize, Some(changed_cols)));
+                    }
+                }
+                _ => {
+                    updates.push((key, meta_h, col_hashes));
+                    dirty.push((r_idx as isize, None));
+                }
             }
         }
-        for (k, h) in updates {
-            st.last_exact_row_hashes.insert(k, h);
+        for (k, mh, ch) in updates {
+            st.last_exact_cell_hashes.insert(k, (mh, ch));
         }
         dirty
     }
@@ -1575,7 +1720,7 @@ impl ProcessTable {
         };
 
         enum ApplyPlan {
-            InPlace(Vec<isize>),
+            InPlace(Vec<(isize, Option<Vec<isize>>)>),
             IncrementalFlat {
                 ops: FlatDiffOps,
                 new_flat_keys: Vec<ProcKey>,
@@ -1673,11 +1818,11 @@ impl ProcessTable {
                     if st.show_deltas {
                         st.delta_baselines.retain(|k, _| ps.idx_by_key.contains_key(k));
                     }
-                    st.last_exact_row_hashes
+                    st.last_exact_cell_hashes
                         .retain(|k, _| ps.idx_by_key.contains_key(k));
                 } else {
                     st.delta_baselines.clear();
-                    st.last_exact_row_hashes.clear();
+                    st.last_exact_cell_hashes.clear();
                 }
             }
 
@@ -1703,7 +1848,7 @@ impl ProcessTable {
                         st.items_by_key.clear();
                     }
                 }
-                let dirty = Self::collect_dirty_visible_rows(st, visible_range);
+                let dirty = Self::collect_dirty_visible_cells(st, visible_range);
                 ApplyPlan::InPlace(dirty)
             } else if !forced_reload
                 && !is_hier
@@ -1781,11 +1926,24 @@ impl ProcessTable {
         match plan {
             ApplyPlan::InPlace(dirty_rows) => {
                 let n_rows = self.outline.numberOfRows();
+                let n_cols = self.outline.numberOfColumns();
                 let mut invalidated = 0u64;
-                for r in dirty_rows {
+                for (r, cols_opt) in dirty_rows {
                     if r >= 0 && r < n_rows {
-                        let rect = self.outline.rectOfRow(r);
-                        self.outline.setNeedsDisplayInRect(rect);
+                        match cols_opt {
+                            Some(cols) => {
+                                for c in cols {
+                                    if c >= 0 && c < n_cols {
+                                        let rect = self.outline.frameOfCellAtColumn_row(c, r);
+                                        self.outline.setNeedsDisplayInRect(rect);
+                                    }
+                                }
+                            }
+                            None => {
+                                let rect = self.outline.rectOfRow(r);
+                                self.outline.setNeedsDisplayInRect(rect);
+                            }
+                        }
                         invalidated += 1;
                     }
                 }
@@ -1924,19 +2082,32 @@ impl ProcessTable {
 
                 NSAnimationContext::endGrouping();
 
-                // Invalidate ONLY visible rows whose exact rendered appearance changed
+                // Invalidate ONLY visible cells whose exact rendered appearance changed
                 // (and weren't already freshly inserted & marked dirty by `endUpdates()`).
                 let post_vis = self.outline.rowsInRect(self.outline.visibleRect());
                 let dirty_rows = {
                     let mut st = self.delegate.ivars().state.borrow_mut();
-                    Self::collect_dirty_visible_rows(&mut st, post_vis)
+                    Self::collect_dirty_visible_cells(&mut st, post_vis)
                 };
                 let n_rows = self.outline.numberOfRows();
+                let n_cols = self.outline.numberOfColumns();
                 let mut invalidated = 0u64;
-                for r in dirty_rows {
+                for (r, cols_opt) in dirty_rows {
                     if r >= 0 && r < n_rows && batch_insert_idxs.binary_search(&(r as usize)).is_err() {
-                        let rect = self.outline.rectOfRow(r);
-                        self.outline.setNeedsDisplayInRect(rect);
+                        match cols_opt {
+                            Some(cols) => {
+                                for c in cols {
+                                    if c >= 0 && c < n_cols {
+                                        let rect = self.outline.frameOfCellAtColumn_row(c, r);
+                                        self.outline.setNeedsDisplayInRect(rect);
+                                    }
+                                }
+                            }
+                            None => {
+                                let rect = self.outline.rectOfRow(r);
+                                self.outline.setNeedsDisplayInRect(rect);
+                            }
+                        }
                         invalidated += 1;
                     }
                 }
@@ -1959,7 +2130,7 @@ impl ProcessTable {
                     st.presentation_is_hier = is_hier;
                     st.presentation_roots = new_flat_keys;
                     st.full_reload_count += 1;
-                    st.last_exact_row_hashes.clear();
+                    st.last_exact_cell_hashes.clear();
                 }
 
                 let _guard = ReloadGuard::enter(&self.delegate.ivars().in_reload_depth);
@@ -1979,10 +2150,10 @@ impl ProcessTable {
                 self.reconcile_selection(&selected);
                 NSAnimationContext::endGrouping();
 
-                // Seed exact visible hashes after full reload so subsequent quiet ticks repaint 0 rows!
+                // Seed exact visible cell hashes after full reload so subsequent quiet ticks repaint 0 cells!
                 let post_vis = self.outline.rowsInRect(self.outline.visibleRect());
                 let mut st = self.delegate.ivars().state.borrow_mut();
-                let _ = Self::collect_dirty_visible_rows(&mut st, post_vis);
+                let _ = Self::collect_dirty_visible_cells(&mut st, post_vis);
             }
         }
     }
@@ -2099,123 +2270,146 @@ impl ProcessTable {
     }
 }
 
-/// Exact presentation fingerprint for a single visible row (every formatted column string,
-/// effective lifecycle, restricted-dim flag, and icon path). Zero approximate bucketing and
-/// zero heap String allocations for all high-churn CPU/task columns when deltas are off.
-pub fn hash_visible_row_exact(st: &TableState, key: ProcKey, cols: &[ColumnId]) -> u64 {
+#[inline]
+fn hash_single_cell_exact(
+    st: &TableState,
+    key: ProcKey,
+    row: &ProcessRow,
+    col: ColumnId,
+    deltas: bool,
+) -> u64 {
     let mut h = DefaultHasher::new();
-    let lc = st.effective_lifecycle(key);
-    lc.hash(&mut h);
-    let Some(row) = st.row_ref(key) else {
-        0u8.hash(&mut h);
-        return h.finish();
-    };
-    row.is_privileged_restricted.hash(&mut h);
-    row.exe_path.as_deref().hash(&mut h);
-    let deltas = st.show_deltas;
-    for &col in cols {
-        if !deltas {
-            match col {
-                ColumnId::ProcessName => {
-                    row.name.as_ref().hash(&mut h);
-                    continue;
-                }
-                ColumnId::User => {
-                    row.user.as_ref().hash(&mut h);
-                    continue;
-                }
-                ColumnId::Kind => {
-                    (row.kind as u8).hash(&mut h);
-                    continue;
-                }
-                ColumnId::Pid => {
-                    row.pid.hash(&mut h);
-                    continue;
-                }
-                ColumnId::Ppid => {
-                    row.ppid.hash(&mut h);
-                    continue;
-                }
-                ColumnId::Threads => {
-                    row.threads.hash(&mut h);
-                    continue;
-                }
-                ColumnId::OpenFiles => {
-                    row.open_files.hash(&mut h);
-                    continue;
-                }
-                ColumnId::PreventingSleep => {
-                    row.preventing_sleep.hash(&mut h);
-                    continue;
-                }
-                ColumnId::AppNap => {
-                    row.app_nap.hash(&mut h);
-                    continue;
-                }
-                ColumnId::CpuPct
-                | ColumnId::GpuPct
-                | ColumnId::PcoreCpuPct
-                | ColumnId::EcoreCpuPct
-                | ColumnId::RunnableWait => {
-                    let v = match col {
-                        ColumnId::CpuPct => row.cpu_pct,
-                        ColumnId::GpuPct => row.gpu_pct,
-                        ColumnId::PcoreCpuPct => row.pcore_cpu_pct,
-                        ColumnId::EcoreCpuPct => row.ecore_cpu_pct,
-                        ColumnId::RunnableWait => row.runnable_wait_pct,
-                        _ => None,
-                    };
-                    // Matches 1-decimal `format_pct` display resolution exactly.
-                    let q: i64 = match v {
-                        Some(f) if f.is_finite() => (f.max(0.0) * 10.0).round() as i64,
-                        _ => -1,
-                    };
-                    q.hash(&mut h);
-                    continue;
-                }
-                ColumnId::QosTier => {
-                    row.qos_tier.hash(&mut h);
-                    continue;
-                }
-                ColumnId::PcoreEnergyMw => {
-                    let q: i64 = match row.pcore_energy_mw {
-                        Some(f) if f.is_finite() => f.round() as i64,
-                        _ => -1,
-                    };
-                    q.hash(&mut h);
-                    continue;
-                }
-                ColumnId::LogicalWrites => {
-                    row.logical_writes.hash(&mut h);
-                    continue;
-                }
-                ColumnId::Ipc => {
-                    let q: i64 = match row.ipc {
-                        Some(f) if f.is_finite() => (f.max(0.0) * 100.0).round() as i64,
-                        _ => -1,
-                    };
-                    q.hash(&mut h);
-                    continue;
-                }
-                ColumnId::IdleWakeUps => {
-                    let q: i64 = match row.idle_wakeups_per_sec {
-                        Some(f) if f.is_finite() => (f.max(0.0) * 10.0).round() as i64,
-                        _ => -1,
-                    };
-                    q.hash(&mut h);
-                    continue;
-                }
-                ColumnId::CpuTime | ColumnId::GpuTime => {
-                    // `format_cpu_time` renders down to centiseconds (10ms).
-                    let raw = if col == ColumnId::CpuTime { row.cpu_time_ns } else { row.gpu_time_ns };
-                    raw.map(|ns| ns / 10_000_000).hash(&mut h);
-                    continue;
-                }
-                _ => {}
+    if !deltas {
+        match col {
+            ColumnId::ProcessName => {
+                row.name.as_ref().hash(&mut h);
+                return h.finish();
             }
+            ColumnId::User => {
+                row.user.as_ref().hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::Kind => {
+                (row.kind as u8).hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::Pid => {
+                row.pid.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::Ppid => {
+                row.ppid.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::Threads => {
+                row.threads.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::OpenFiles => {
+                row.open_files.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::PreventingSleep => {
+                row.preventing_sleep.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::AppNap => {
+                row.app_nap.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::CpuPct
+            | ColumnId::GpuPct
+            | ColumnId::PcoreCpuPct
+            | ColumnId::EcoreCpuPct
+            | ColumnId::RunnableWait => {
+                let v = match col {
+                    ColumnId::CpuPct => row.cpu_pct,
+                    ColumnId::GpuPct => row.gpu_pct,
+                    ColumnId::PcoreCpuPct => row.pcore_cpu_pct,
+                    ColumnId::EcoreCpuPct => row.ecore_cpu_pct,
+                    ColumnId::RunnableWait => row.runnable_wait_pct,
+                    _ => None,
+                };
+                let q: i64 = match v {
+                    Some(f) if f.is_finite() => (f.max(0.0) * 10.0).round() as i64,
+                    _ => -1,
+                };
+                q.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::QosTier => {
+                row.qos_tier.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::PcoreEnergyMw => {
+                let q: i64 = match row.pcore_energy_mw {
+                    Some(f) if f.is_finite() => f.round() as i64,
+                    _ => -1,
+                };
+                q.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::LogicalWrites => {
+                row.logical_writes.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::Ipc => {
+                let q: i64 = match row.ipc {
+                    Some(f) if f.is_finite() => (f.max(0.0) * 100.0).round() as i64,
+                    _ => -1,
+                };
+                q.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::IdleWakeUps => {
+                let q: i64 = match row.idle_wakeups_per_sec {
+                    Some(f) if f.is_finite() => (f.max(0.0) * 10.0).round() as i64,
+                    _ => -1,
+                };
+                q.hash(&mut h);
+                return h.finish();
+            }
+            ColumnId::CpuTime | ColumnId::GpuTime => {
+                let raw = if col == ColumnId::CpuTime {
+                    row.cpu_time_ns
+                } else {
+                    row.gpu_time_ns
+                };
+                raw.map(|ns| ns / 10_000_000).hash(&mut h);
+                return h.finish();
+            }
+            _ => {}
         }
-        st.format_cell_for(key, col).hash(&mut h);
     }
+    st.format_cell_for(key, col).hash(&mut h);
+    h.finish()
+}
+
+/// Computes `(row_meta_hash, per_column_hashes)` so unchanged columns are NEVER repainted!
+fn hash_visible_cells_exact(st: &TableState, key: ProcKey, cols: &[ColumnId]) -> (u64, Vec<u64>) {
+    let mut mh = DefaultHasher::new();
+    st.effective_lifecycle(key).hash(&mut mh);
+    let Some(row) = st.row_ref(key) else {
+        0u8.hash(&mut mh);
+        return (mh.finish(), Vec::new());
+    };
+    row.is_privileged_restricted.hash(&mut mh);
+    row.exe_path.as_deref().hash(&mut mh);
+    let deltas = st.show_deltas;
+    let mut ch = Vec::with_capacity(cols.len());
+    for &col in cols {
+        ch.push(hash_single_cell_exact(st, key, row, col, deltas));
+    }
+    (mh.finish(), ch)
+}
+
+/// Exact presentation fingerprint for a single visible row (every formatted column string,
+/// effective lifecycle, restricted-dim flag, and icon path).
+pub fn hash_visible_row_exact(st: &TableState, key: ProcKey, cols: &[ColumnId]) -> u64 {
+    let (meta, ch) = hash_visible_cells_exact(st, key, cols);
+    let mut h = DefaultHasher::new();
+    meta.hash(&mut h);
+    ch.hash(&mut h);
     h.finish()
 }
 

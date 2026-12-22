@@ -6,6 +6,7 @@ use crate::model::{ProcessRow, SystemSnapshot};
 use crate::sys::inspector::inspect_open_fds;
 use crate::tcb::identity::ProcKey;
 use crate::ui::actions::{copy_string_to_pasteboard, ActionTarget};
+use crate::ui::graphs::{GraphData, GraphView};
 use crate::ui::table_policy::contains_ascii_icase;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -49,6 +50,8 @@ pub struct InspectorWindow {
     pgid_lbl: Retained<NSTextField>,
     user_lbl: Retained<NSTextField>,
     path_lbl: Retained<NSTextField>,
+    cpu_sparkline: Retained<GraphView>,
+    cpu_hist: Vec<f32>,
 
     // Memory tab
     m_phys: Retained<NSTextField>,
@@ -129,7 +132,7 @@ impl InspectorWindow {
             &NSString::from_str(&format!("{} ({})", row.name, row.pid)),
             mtm,
         );
-        title_lbl.setFrame(CGRect::new(CGPoint::new(62.0, h - 38.0), CGSize::new(w - 80.0, 20.0)));
+        title_lbl.setFrame(CGRect::new(CGPoint::new(62.0, h - 38.0), CGSize::new(w - 196.0, 20.0)));
         title_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(14.0, unsafe {
             NSFontWeightSemibold
         })));
@@ -137,6 +140,24 @@ impl InspectorWindow {
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
         );
         root.addSubview(&title_lbl);
+
+        // Live per-process Retina CPU % sparkline in header right
+        let cpu_sparkline = GraphView::new(
+            mtm,
+            CGRect::new(CGPoint::new(w - 126.0, h - 54.0), CGSize::new(112.0, 34.0)),
+            GraphData::SingleArea {
+                values: Vec::new(),
+                fixed_max: None,
+                r: 0.224,
+                g: 0.831,
+                b: 1.0,
+            },
+            true,
+        );
+        cpu_sparkline.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+        root.addSubview(&cpu_sparkline);
 
         // Parent Process clickable link
         let pl = NSTextField::labelWithString(&NSString::from_str("Parent Process:"), mtm);
@@ -379,6 +400,8 @@ impl InspectorWindow {
             pgid_lbl,
             user_lbl,
             path_lbl,
+            cpu_sparkline,
+            cpu_hist: Vec::with_capacity(60),
             m_phys,
             m_real,
             m_virt,
@@ -431,8 +454,21 @@ impl InspectorWindow {
         }
     }
 
-    fn apply_row(&self, r: &ProcessRow) {
+    fn apply_row(&mut self, r: &ProcessRow) {
         let _ = (&self.parent_btn, &self.pgid_lbl, &self.user_lbl, &self.path_lbl);
+        if let Some(c) = r.cpu_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+            if self.cpu_hist.len() >= 60 {
+                self.cpu_hist.remove(0);
+            }
+            self.cpu_hist.push(c as f32);
+            self.cpu_sparkline.set_data(GraphData::SingleArea {
+                values: self.cpu_hist.clone(),
+                fixed_max: None,
+                r: 0.224,
+                g: 0.831,
+                b: 1.0,
+            });
+        }
         self.m_phys.setStringValue(&NSString::from_str(
             &r.phys_footprint.map(format_bytes_mem).unwrap_or_else(|| NO_VALUE.into()),
         ));

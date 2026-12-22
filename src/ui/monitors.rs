@@ -203,6 +203,7 @@ struct AppleSiliconHud {
     watts_split_lbl: Retained<NSTextField>,
     power_rail_bar: Retained<HudPowerRailView>,
     watts_graph: Retained<GraphView>,
+    core_bars: Retained<GraphView>,
     pcore_clk_lbl: Retained<NSTextField>,
     pcore_bar: Retained<HudBarView>,
     ecore_clk_lbl: Retained<NSTextField>,
@@ -215,6 +216,7 @@ struct AppleSiliconHud {
     vram_bar: Retained<HudBarView>,
     sensors_lbl: Retained<NSTextField>,
     fans_lbl: Retained<NSTextField>,
+    top_procs_lbl: Retained<NSTextField>,
 }
 
 pub struct AuxiliaryMonitors {
@@ -490,8 +492,8 @@ impl AuxiliaryMonitors {
             return hud.panel.clone();
         }
         let w = 428.0;
-        let h = 406.0;
-        let rect = CGRect::new(CGPoint::new(200.0, 220.0), CGSize::new(w, h));
+        let h = 486.0;
+        let rect = CGRect::new(CGPoint::new(200.0, 180.0), CGSize::new(w, h));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::UtilityWindow;
@@ -634,7 +636,7 @@ impl AuxiliaryMonitors {
 
         let watts_graph = GraphView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 154.0), CGSize::new(inner_w, 64.0)),
+            CGRect::new(CGPoint::new(pad, h - 150.0), CGSize::new(inner_w, 60.0)),
             GraphData::SingleArea {
                 values: Vec::new(),
                 fixed_max: None,
@@ -646,11 +648,35 @@ impl AuxiliaryMonitors {
         );
         root.addSubview(&watts_graph);
 
+        // Live Per-Core P+E Cluster Mini-Meter (all cores live!)
+        let _cores_hdr = mk_lbl(
+            "LIVE PER-CORE UTILIZATION (P-CORES · E-CORES)",
+            pad,
+            h - 168.0,
+            inner_w,
+            13.0,
+            9.5,
+            unsafe { NSFontWeightSemibold },
+            NSTextAlignment::Left,
+            true,
+        );
+        let core_bars = GraphView::new(
+            mtm,
+            CGRect::new(CGPoint::new(pad, h - 210.0), CGSize::new(inner_w, 40.0)),
+            GraphData::CoreBars {
+                cores: Vec::new(),
+                perf_cores: 0,
+                compact_dock: false,
+            },
+            true,
+        );
+        root.addSubview(&core_bars);
+
         // Live Silicon Clocks (3 Horizontal Meter Gauges scaled to pmgr max DVFS clocks)
         let _clk_hdr = mk_lbl(
             "LIVE SILICON DVFS CLOCKS",
             pad,
-            h - 174.0,
+            h - 228.0,
             inner_w,
             13.0,
             9.5,
@@ -661,7 +687,7 @@ impl AuxiliaryMonitors {
         let pcore_clk_lbl = mk_lbl(
             "P-Cluster: -- MHz",
             pad,
-            h - 191.0,
+            h - 245.0,
             inner_w,
             15.0,
             11.0,
@@ -671,7 +697,7 @@ impl AuxiliaryMonitors {
         );
         let pcore_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 201.0), CGSize::new(inner_w, 6.0)),
+            CGRect::new(CGPoint::new(pad, h - 255.0), CGSize::new(inner_w, 6.0)),
             (0.20, 0.58, 0.98),
         );
         root.addSubview(&pcore_bar);
@@ -679,7 +705,7 @@ impl AuxiliaryMonitors {
         let ecore_clk_lbl = mk_lbl(
             "E-Cluster: -- MHz",
             pad,
-            h - 220.0,
+            h - 274.0,
             inner_w,
             15.0,
             11.0,
@@ -689,7 +715,7 @@ impl AuxiliaryMonitors {
         );
         let ecore_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 230.0), CGSize::new(inner_w, 6.0)),
+            CGRect::new(CGPoint::new(pad, h - 284.0), CGSize::new(inner_w, 6.0)),
             (0.19, 0.82, 0.35),
         );
         root.addSubview(&ecore_bar);
@@ -697,7 +723,7 @@ impl AuxiliaryMonitors {
         let gpu_clk_lbl = mk_lbl(
             "GPU Core:  -- MHz",
             pad,
-            h - 249.0,
+            h - 303.0,
             inner_w,
             15.0,
             11.0,
@@ -707,7 +733,7 @@ impl AuxiliaryMonitors {
         );
         let gpu_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 259.0), CGSize::new(inner_w, 6.0)),
+            CGRect::new(CGPoint::new(pad, h - 313.0), CGSize::new(inner_w, 6.0)),
             (0.75, 0.35, 0.95),
         );
         root.addSubview(&gpu_bar);
@@ -716,7 +742,7 @@ impl AuxiliaryMonitors {
         let _bw_hdr = mk_lbl(
             "UNIFIED MEMORY BANDWIDTH",
             pad,
-            h - 282.0,
+            h - 336.0,
             inner_w * 0.48,
             13.0,
             9.5,
@@ -727,7 +753,7 @@ impl AuxiliaryMonitors {
         let bw_val_lbl = mk_lbl(
             "-- GB/s",
             pad + inner_w * 0.42,
-            h - 283.0,
+            h - 337.0,
             inner_w * 0.58,
             15.0,
             10.5,
@@ -737,7 +763,7 @@ impl AuxiliaryMonitors {
         );
         let bw_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 295.0), CGSize::new(inner_w, 7.0)),
+            CGRect::new(CGPoint::new(pad, h - 349.0), CGSize::new(inner_w, 7.0)),
             (0.22, 0.83, 0.98),
         );
         root.addSubview(&bw_bar);
@@ -745,7 +771,7 @@ impl AuxiliaryMonitors {
         let _vram_hdr = mk_lbl(
             "METAL GPU WORKING SET",
             pad,
-            h - 318.0,
+            h - 372.0,
             inner_w * 0.50,
             13.0,
             9.5,
@@ -756,7 +782,7 @@ impl AuxiliaryMonitors {
         let vram_val_lbl = mk_lbl(
             "-- / --",
             pad + inner_w * 0.50,
-            h - 319.0,
+            h - 373.0,
             inner_w * 0.50,
             15.0,
             10.5,
@@ -766,16 +792,16 @@ impl AuxiliaryMonitors {
         );
         let vram_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 331.0), CGSize::new(inner_w, 7.0)),
+            CGRect::new(CGPoint::new(pad, h - 385.0), CGSize::new(inner_w, 7.0)),
             (0.20, 0.58, 0.98),
         );
         root.addSubview(&vram_bar);
 
-        // Thermals & Active Cooling Footer Strip
+        // Thermals, Active Cooling & Top-3 Consumers Cockpit Strip
         let _th_hdr = mk_lbl(
             "THERMAL SENSORS & COOLING",
             pad,
-            52.0,
+            78.0,
             inner_w,
             13.0,
             9.5,
@@ -786,7 +812,7 @@ impl AuxiliaryMonitors {
         let sensors_lbl = mk_lbl(
             "Die -- °C  ·  SSD -- °C  ·  Batt -- °C",
             pad,
-            34.0,
+            60.0,
             inner_w,
             15.0,
             11.0,
@@ -797,13 +823,24 @@ impl AuxiliaryMonitors {
         let fans_lbl = mk_lbl(
             "Cooling Fans: --",
             pad,
-            15.0,
+            42.0,
             inner_w,
             15.0,
             10.5,
             unsafe { NSFontWeightRegular },
             NSTextAlignment::Left,
             true,
+        );
+        let top_procs_lbl = mk_lbl(
+            "Top CPU: --",
+            pad,
+            16.0,
+            inner_w,
+            16.0,
+            10.5,
+            unsafe { NSFontWeightMedium },
+            NSTextAlignment::Left,
+            false,
         );
 
         panel.setContentView(Some(&root_for_panel));
@@ -817,6 +854,7 @@ impl AuxiliaryMonitors {
             watts_split_lbl,
             power_rail_bar,
             watts_graph,
+            core_bars,
             pcore_clk_lbl,
             pcore_bar,
             ecore_clk_lbl,
@@ -829,6 +867,7 @@ impl AuxiliaryMonitors {
             vram_bar,
             sensors_lbl,
             fans_lbl,
+            top_procs_lbl,
         });
         ret
     }
@@ -1077,6 +1116,39 @@ impl AuxiliaryMonitors {
                     g: 0.62,
                     b: 0.04,
                 });
+                hud.core_bars.set_data(GraphData::CoreBars {
+                    cores: snap.cpu.per_core.clone(),
+                    perf_cores: snap.topology.perf_cores,
+                    compact_dock: false,
+                });
+
+                // Live Top-3 CPU Consumers Cockpit Strip (O(N) top-3 scan, zero sort alloc!)
+                let mut top3: [Option<(&str, f64)>; 3] = [None; 3];
+                for r in snap.process_rows() {
+                    let Some(c) = r.cpu_pct.filter(|v| v.is_finite() && *v >= 0.1) else {
+                        continue;
+                    };
+                    for slot in 0..3 {
+                        if top3[slot].is_none_or(|(_, best)| c > best) {
+                            for shift in (slot + 1..3).rev() {
+                                top3[shift] = top3[shift - 1];
+                            }
+                            top3[slot] = Some((r.name.as_ref(), c));
+                            break;
+                        }
+                    }
+                }
+                let mut top_parts = Vec::with_capacity(3);
+                for (name, c) in top3.into_iter().flatten() {
+                    let short: String = name.chars().take(14).collect();
+                    top_parts.push(format!("{short} {c:.0}%"));
+                }
+                let top_str = if top_parts.is_empty() {
+                    "Top CPU: Idle".into()
+                } else {
+                    format!("Top: {}", top_parts.join(" · "))
+                };
+                hud.top_procs_lbl.setStringValue(&NSString::from_str(&top_str));
             }
         }
 

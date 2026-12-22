@@ -30,6 +30,14 @@ struct FooterDrawState {
     snap: Option<Arc<SystemSnapshot>>,
 }
 
+#[inline]
+fn rects_intersect(a: CGRect, b: CGRect) -> bool {
+    a.origin.x < b.origin.x + b.size.width
+        && a.origin.x + a.size.width > b.origin.x
+        && a.origin.y < b.origin.y + b.size.height
+        && a.origin.y + a.size.height > b.origin.y
+}
+
 pub struct BottomFooterViewIvars {
     state: RefCell<FooterDrawState>,
     attrs_key_left: Retained<NSDictionary<NSString, AnyObject>>,
@@ -111,7 +119,7 @@ define_class!(
         }
 
         #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        fn draw_rect(&self, dirty: NSRect) {
             let bounds = self.bounds();
             if bounds.size.width <= 20.0 || bounds.size.height <= 20.0 {
                 return;
@@ -127,29 +135,6 @@ define_class!(
                 (st.tab, st.disk_show_data, st.net_show_data, st.smooth_phase, st.snap.clone())
             };
 
-            // Match Apple Activity Monitor footer background rgb(36,35,36) in Dark Mode
-            if dark {
-                CGContext::set_rgb_fill_color(Some(&ctx), 0.141, 0.137, 0.141, 1.0);
-                CGContext::fill_rect(Some(&ctx), bounds);
-            } else {
-                NSColor::controlBackgroundColor().setFill();
-                objc2_app_kit::NSBezierPath::fillRect(bounds);
-            }
-
-            // Crisp 1pt top separator hairline matching Apple's rgb(166,166,166)
-            if dark {
-                CGContext::set_rgb_fill_color(Some(&ctx), 0.651, 0.651, 0.651, 1.0);
-            } else {
-                CGContext::set_rgb_fill_color(Some(&ctx), 0.55, 0.55, 0.55, 1.0);
-            }
-            CGContext::fill_rect(
-                Some(&ctx),
-                CGRect::new(
-                    CGPoint::new(0.0, bounds.size.height - 1.0),
-                    CGSize::new(bounds.size.width, 1.0),
-                ),
-            );
-
             // Apple Activity Monitor fixed-width horizontally centered 3-zone card
             // (580pt for CPU/Memory/Energy, 590pt for Disk/Network; height 90pt, y=14pt, radius=5.5pt)
             let target_w = match tab {
@@ -161,19 +146,54 @@ define_class!(
             let card_h = (bounds.size.height - 27.0).clamp(60.0, 90.0);
             let card = CGRect::new(CGPoint::new(card_x, 14.0), CGSize::new(card_w, card_h));
 
+            // Fast-path: if `dirty` lies strictly inside the card interior (e.g., 120 Hz smooth
+            // graph scroll), skip painting the outer margins, top separator, and rounded border!
+            let dirty_inside_card = dirty.origin.x >= card.origin.x + 1.0
+                && dirty.origin.y >= card.origin.y + 1.0
+                && (dirty.origin.x + dirty.size.width) <= (card.origin.x + card.size.width - 1.0)
+                && (dirty.origin.y + dirty.size.height) <= (card.origin.y + card.size.height - 1.0);
+
+            if !dirty_inside_card {
+                // Match Apple Activity Monitor footer background rgb(36,35,36) in Dark Mode
+                if dark {
+                    CGContext::set_rgb_fill_color(Some(&ctx), 0.141, 0.137, 0.141, 1.0);
+                    CGContext::fill_rect(Some(&ctx), bounds);
+                } else {
+                    NSColor::controlBackgroundColor().setFill();
+                    objc2_app_kit::NSBezierPath::fillRect(bounds);
+                }
+
+                // Crisp 1pt top separator hairline matching Apple's rgb(166,166,166)
+                let sep_rect = CGRect::new(
+                    CGPoint::new(0.0, bounds.size.height - 1.0),
+                    CGSize::new(bounds.size.width, 1.0),
+                );
+                if rects_intersect(dirty, sep_rect) {
+                    if dark {
+                        CGContext::set_rgb_fill_color(Some(&ctx), 0.651, 0.651, 0.651, 1.0);
+                    } else {
+                        CGContext::set_rgb_fill_color(Some(&ctx), 0.55, 0.55, 0.55, 1.0);
+                    }
+                    CGContext::fill_rect(Some(&ctx), sep_rect);
+                }
+            }
+
             // Raised card inner fill matching Apple's rgb(45,44,45) in Dark Mode
             CGContext::save_g_state(Some(&ctx));
-            fill_rounded_rect(&ctx, card, 6.0);
-            CGContext::clip(Some(&ctx));
+            if !dirty_inside_card {
+                fill_rounded_rect(&ctx, card, 6.0);
+                CGContext::clip(Some(&ctx));
+            }
             if dark {
                 CGContext::set_rgb_fill_color(Some(&ctx), 0.176, 0.173, 0.176, 1.0);
             } else {
                 CGContext::set_rgb_fill_color(Some(&ctx), 0.975, 0.975, 0.975, 1.0);
             }
-            CGContext::fill_rect(Some(&ctx), card);
+            CGContext::fill_rect(Some(&ctx), if dirty_inside_card { dirty } else { card });
             self.draw_tab_contents(
                 &ctx,
                 card,
+                dirty,
                 dark,
                 tab,
                 disk_data,
@@ -183,19 +203,21 @@ define_class!(
             );
             CGContext::restore_g_state(Some(&ctx));
 
-            // Crisp 1pt rounded card border matching Apple's rgb(166,166,166)
-            let border = CGRect::new(
-                CGPoint::new(card.origin.x + 0.5, card.origin.y + 0.5),
-                CGSize::new((card.size.width - 1.0).max(0.0), (card.size.height - 1.0).max(0.0)),
-            );
-            fill_rounded_rect(&ctx, border, 6.0);
-            if dark {
-                CGContext::set_rgb_stroke_color(Some(&ctx), 0.651, 0.651, 0.651, 1.0);
-            } else {
-                CGContext::set_rgb_stroke_color(Some(&ctx), 0.55, 0.55, 0.55, 1.0);
+            if !dirty_inside_card {
+                // Crisp 1pt rounded card border matching Apple's rgb(166,166,166)
+                let border = CGRect::new(
+                    CGPoint::new(card.origin.x + 0.5, card.origin.y + 0.5),
+                    CGSize::new((card.size.width - 1.0).max(0.0), (card.size.height - 1.0).max(0.0)),
+                );
+                fill_rounded_rect(&ctx, border, 6.0);
+                if dark {
+                    CGContext::set_rgb_stroke_color(Some(&ctx), 0.651, 0.651, 0.651, 1.0);
+                } else {
+                    CGContext::set_rgb_stroke_color(Some(&ctx), 0.55, 0.55, 0.55, 1.0);
+                }
+                CGContext::set_line_width(Some(&ctx), 1.0);
+                CGContext::stroke_path(Some(&ctx));
             }
-            CGContext::set_line_width(Some(&ctx), 1.0);
-            CGContext::stroke_path(Some(&ctx));
         }
     }
 );
@@ -291,6 +313,7 @@ impl BottomFooterView {
     fn draw_row(
         &self,
         ctx: &CGContext,
+        dirty: CGRect,
         zone_x: f64,
         zone_w: f64,
         y: f64,
@@ -300,6 +323,10 @@ impl BottomFooterView {
         divider_below: bool,
         dark: bool,
     ) {
+        let row_rect = CGRect::new(CGPoint::new(zone_x, y - 3.0), CGSize::new(zone_w, 20.0));
+        if !rects_intersect(dirty, row_rect) {
+            return;
+        }
         let pad = 10.0;
         let inner_w = (zone_w - pad * 2.0).max(40.0);
         let key_w = (inner_w * 0.60).min(114.0);
@@ -325,7 +352,23 @@ impl BottomFooterView {
         }
     }
 
-    fn draw_zone_header(&self, ctx: &CGContext, x: f64, w: f64, card: CGRect, title: &str, dark: bool) {
+    fn draw_zone_header(
+        &self,
+        ctx: &CGContext,
+        dirty: CGRect,
+        x: f64,
+        w: f64,
+        card: CGRect,
+        title: &str,
+        dark: bool,
+    ) {
+        let hdr_rect = CGRect::new(
+            CGPoint::new(x, card.origin.y + card.size.height - 25.0),
+            CGSize::new(w, 25.0),
+        );
+        if !rects_intersect(dirty, hdr_rect) {
+            return;
+        }
         let cap_y = card.origin.y + card.size.height - 20.5;
         Self::draw_str(
             title,
@@ -335,10 +378,12 @@ impl BottomFooterView {
         Self::draw_h_divider(ctx, x + 10.0, card.origin.y + card.size.height - 24.0, (w - 20.0).max(0.0), dark);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tab_contents(
         &self,
         ctx: &CGContext,
         card: CGRect,
+        dirty: CGRect,
         dark: bool,
         tab: TabKind,
         disk_data: bool,
@@ -390,11 +435,11 @@ impl BottomFooterView {
                     )
                 };
 
-                self.draw_row(ctx, cx, side_w, cy + ch - 23.0, "System:", &sys, ValTint::Red, true, dark);
-                self.draw_row(ctx, cx, side_w, cy + ch - 43.0, "User:", &usr, ValTint::Blue, true, dark);
-                self.draw_row(ctx, cx, side_w, cy + ch - 63.0, "Idle:", &idle, ValTint::Normal, false, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 23.0, "System:", &sys, ValTint::Red, true, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 43.0, "User:", &usr, ValTint::Blue, true, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 63.0, "Idle:", &idle, ValTint::Normal, false, dark);
 
-                self.draw_zone_header(ctx, x1, mid_w, card, "CPU LOAD", dark);
+                self.draw_zone_header(ctx, dirty, x1, mid_w, card, "CPU LOAD", dark);
                 draw_graph_with_phase(
                     ctx,
                     CGRect::new(
@@ -406,8 +451,8 @@ impl BottomFooterView {
                     smooth_phase,
                 );
 
-                self.draw_row(ctx, x2, side_w, cy + ch - 23.0, "Threads:", &threads, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x2, side_w, cy + ch - 43.0, "Processes:", &procs, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 23.0, "Threads:", &threads, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 43.0, "Processes:", &procs, ValTint::Normal, true, dark);
             }
             TabKind::Memory => {
                 // Exact Apple Activity Monitor Memory card: x1=415.5, x2=607.5 inside 222..802 card
@@ -445,7 +490,7 @@ impl BottomFooterView {
                     )
                 };
 
-                self.draw_zone_header(ctx, cx, left_w, card, "MEMORY PRESSURE", dark);
+                self.draw_zone_header(ctx, dirty, cx, left_w, card, "MEMORY PRESSURE", dark);
                 draw_graph_with_phase(
                     ctx,
                     CGRect::new(
@@ -458,15 +503,15 @@ impl BottomFooterView {
                 );
 
                 // Middle zone: 4 rows at exact measured Apple Y coordinates (dividers at 79, 59, 39)
-                self.draw_row(ctx, x1, mid_w, cy + ch - 23.0, "Physical Memory:", &phys, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x1, mid_w, cy + ch - 43.0, "Memory Used:", &used, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x1, mid_w, cy + ch - 63.0, "Cached Files:", &cached, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x1, mid_w, cy + ch - 83.0, "Swap Used:", &swap, ValTint::Normal, false, dark);
+                self.draw_row(ctx, dirty, x1, mid_w, cy + ch - 23.0, "Physical Memory:", &phys, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x1, mid_w, cy + ch - 43.0, "Memory Used:", &used, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x1, mid_w, cy + ch - 63.0, "Cached Files:", &cached, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x1, mid_w, cy + ch - 83.0, "Swap Used:", &swap, ValTint::Normal, false, dark);
 
                 // Right zone: 3 rows vertically centered at exact Apple Y coordinates (69, 51, 33), ZERO dividers
-                self.draw_row(ctx, x2, right_w, cy + ch - 35.0, "App Memory:", &app, ValTint::Normal, false, dark);
-                self.draw_row(ctx, x2, right_w, cy + ch - 53.0, "Wired Memory:", &wired, ValTint::Normal, false, dark);
-                self.draw_row(ctx, x2, right_w, cy + ch - 71.0, "Compressed:", &comp, ValTint::Normal, false, dark);
+                self.draw_row(ctx, dirty, x2, right_w, cy + ch - 35.0, "App Memory:", &app, ValTint::Normal, false, dark);
+                self.draw_row(ctx, dirty, x2, right_w, cy + ch - 53.0, "Wired Memory:", &wired, ValTint::Normal, false, dark);
+                self.draw_row(ctx, dirty, x2, right_w, cy + ch - 71.0, "Compressed:", &comp, ValTint::Normal, false, dark);
             }
             TabKind::Energy => {
                 // Exact Apple Activity Monitor Energy card:
@@ -530,7 +575,7 @@ impl BottomFooterView {
                     )
                 };
 
-                self.draw_zone_header(ctx, cx, side_w, card, "ENERGY IMPACT", dark);
+                self.draw_zone_header(ctx, dirty, cx, side_w, card, "ENERGY IMPACT", dark);
                 draw_graph_with_phase(
                     ctx,
                     CGRect::new(
@@ -554,14 +599,14 @@ impl BottomFooterView {
                     .filter(|s| s.total_watts.is_finite() && s.total_watts >= 0.01)
                 {
                     let soc_val = format!("{:.1} W", soc.total_watts);
-                    self.draw_row(ctx, x1, mid_w, cy + ch - 23.0, "SoC power:", &soc_val, ValTint::Blue, true, dark);
+                    self.draw_row(ctx, dirty, x1, mid_w, cy + ch - 23.0, "SoC power:", &soc_val, ValTint::Blue, true, dark);
                 }
-                self.draw_row(ctx, x1, mid_w, cy + ch - 43.0, "Remaining charge:", &charge, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x1, mid_w, cy + ch - 63.0, rem_k, &rem_v, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x1, mid_w, cy + ch - 83.0, src_k, &src_v, ValTint::Normal, false, dark);
+                self.draw_row(ctx, dirty, x1, mid_w, cy + ch - 43.0, "Remaining charge:", &charge, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x1, mid_w, cy + ch - 63.0, rem_k, &rem_v, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x1, mid_w, cy + ch - 83.0, src_k, &src_v, ValTint::Normal, false, dark);
 
                 // Right zone: full-width green BATTERY (Last 12 hours) graph
-                self.draw_zone_header(ctx, x2, side_w, card, "BATTERY (Last 12 hours)", dark);
+                self.draw_zone_header(ctx, dirty, x2, side_w, card, "BATTERY (Last 12 hours)", dark);
                 draw_graph_with_phase(
                     ctx,
                     CGRect::new(
@@ -626,10 +671,10 @@ impl BottomFooterView {
                 let data_in_tint = if disk_data { ValTint::Blue } else { ValTint::Normal };
                 let data_out_tint = if disk_data { ValTint::Red } else { ValTint::Normal };
 
-                self.draw_row(ctx, cx, side_w, cy + ch - 23.0, "Reads in:", &ri, ValTint::Normal, true, dark);
-                self.draw_row(ctx, cx, side_w, cy + ch - 43.0, "Writes out:", &wo, ValTint::Normal, true, dark);
-                self.draw_row(ctx, cx, side_w, cy + ch - 63.0, "Reads in/sec:", &ris, io_in_tint, true, dark);
-                self.draw_row(ctx, cx, side_w, cy + ch - 83.0, "Writes out/sec:", &wos, io_out_tint, false, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 23.0, "Reads in:", &ri, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 43.0, "Writes out:", &wo, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 63.0, "Reads in/sec:", &ris, io_in_tint, true, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 83.0, "Writes out/sec:", &wos, io_out_tint, false, dark);
 
                 draw_graph_with_phase(
                     ctx,
@@ -646,10 +691,10 @@ impl BottomFooterView {
                     smooth_phase,
                 );
 
-                self.draw_row(ctx, x2, side_w, cy + ch - 23.0, "Data read:", &dr, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x2, side_w, cy + ch - 43.0, "Data written:", &dw, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x2, side_w, cy + ch - 63.0, "Data read/sec:", &drs, data_in_tint, true, dark);
-                self.draw_row(ctx, x2, side_w, cy + ch - 83.0, "Data written/sec:", &dws, data_out_tint, false, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 23.0, "Data read:", &dr, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 43.0, "Data written:", &dw, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 63.0, "Data read/sec:", &drs, data_in_tint, true, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 83.0, "Data written/sec:", &dws, data_out_tint, false, dark);
             }
             TabKind::Network => {
                 // Exact Apple Activity Monitor Network card: 196 | 197 | 196 inside 589pt centered card
@@ -697,10 +742,10 @@ impl BottomFooterView {
                 let data_in_tint = if net_data { ValTint::Blue } else { ValTint::Normal };
                 let data_out_tint = if net_data { ValTint::Red } else { ValTint::Normal };
 
-                self.draw_row(ctx, cx, side_w, cy + ch - 23.0, "Packets in:", &pi, ValTint::Normal, true, dark);
-                self.draw_row(ctx, cx, side_w, cy + ch - 43.0, "Packets out:", &po, ValTint::Normal, true, dark);
-                self.draw_row(ctx, cx, side_w, cy + ch - 63.0, "Packets in/sec:", &pis, pkt_in_tint, true, dark);
-                self.draw_row(ctx, cx, side_w, cy + ch - 83.0, "Packets out/sec:", &pos, pkt_out_tint, false, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 23.0, "Packets in:", &pi, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 43.0, "Packets out:", &po, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 63.0, "Packets in/sec:", &pis, pkt_in_tint, true, dark);
+                self.draw_row(ctx, dirty, cx, side_w, cy + ch - 83.0, "Packets out/sec:", &pos, pkt_out_tint, false, dark);
 
                 draw_graph_with_phase(
                     ctx,
@@ -717,10 +762,10 @@ impl BottomFooterView {
                     smooth_phase,
                 );
 
-                self.draw_row(ctx, x2, side_w, cy + ch - 23.0, "Data received:", &rcvd, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x2, side_w, cy + ch - 43.0, "Data sent:", &sent, ValTint::Normal, true, dark);
-                self.draw_row(ctx, x2, side_w, cy + ch - 63.0, "Download:", &down, data_in_tint, true, dark);
-                self.draw_row(ctx, x2, side_w, cy + ch - 83.0, "Upload:", &up, data_out_tint, false, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 23.0, "Data received:", &rcvd, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 43.0, "Data sent:", &sent, ValTint::Normal, true, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 63.0, "Download:", &down, data_in_tint, true, dark);
+                self.draw_row(ctx, dirty, x2, side_w, cy + ch - 83.0, "Upload:", &up, data_out_tint, false, dark);
             }
         }
     }
@@ -836,7 +881,8 @@ impl BottomPanel {
         ));
     }
 
-    /// Updates ProMotion 120 Hz sub-interval smooth scroll phase and dirties ONLY the card rect.
+    /// Updates ProMotion 120 Hz sub-interval smooth scroll phase and dirties ONLY the
+    /// centered graph rectangle (skipping all 15 CoreText `NSStringDrawing` text draws at 120 Hz!).
     pub fn set_smooth_phase(&self, phase: f64) {
         let tab = {
             let mut st = self.root.ivars().state.borrow_mut();
@@ -851,9 +897,37 @@ impl BottomPanel {
         let card_w = (b.size.width - 28.0).clamp(360.0, target_w);
         let card_x = ((b.size.width - card_w) * 0.5).floor();
         let card_h = (b.size.height - 27.0).clamp(60.0, 90.0);
-        self.root.setNeedsDisplayInRect(CGRect::new(
-            CGPoint::new(card_x, 14.0),
-            CGSize::new(card_w, card_h),
-        ));
+        let graph_rect = match tab {
+            TabKind::Memory => {
+                let left_w = (card_w * 0.3336).round();
+                CGRect::new(
+                    CGPoint::new(card_x + 1.5, 15.0),
+                    CGSize::new((left_w - 3.0).max(20.0), (card_h - 26.0).max(16.0)),
+                )
+            }
+            TabKind::Energy => {
+                // Energy has graphs on left & right with battery text in the middle; dirty only the 2 graphs!
+                let side_w = (card_w * 0.341).round();
+                let mid_w = (card_w - side_w * 2.0).max(120.0);
+                self.root.setNeedsDisplayInRect(CGRect::new(
+                    CGPoint::new(card_x + 1.5, 15.0),
+                    CGSize::new((side_w - 3.0).max(20.0), (card_h - 26.0).max(16.0)),
+                ));
+                self.root.setNeedsDisplayInRect(CGRect::new(
+                    CGPoint::new(card_x + side_w + mid_w + 1.5, 15.0),
+                    CGSize::new((side_w - 3.0).max(20.0), (card_h - 26.0).max(16.0)),
+                ));
+                return;
+            }
+            _ => {
+                let side_w = (card_w * 0.341).round();
+                let mid_w = (card_w - side_w * 2.0).max(120.0);
+                CGRect::new(
+                    CGPoint::new(card_x + side_w + 1.0, 15.0),
+                    CGSize::new((mid_w - 2.0).max(20.0), (card_h - 26.0).max(16.0)),
+                )
+            }
+        };
+        self.root.setNeedsDisplayInRect(graph_rect);
     }
 }

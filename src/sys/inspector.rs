@@ -180,6 +180,15 @@ pub fn inspect_open_fds(pid: i32, exe_path: Option<&str>) -> Result<Vec<OpenFdEn
         }
     }
 
+    // Surface bound listening sockets & active network connections right after cwd/txt!
+    entries.sort_by_key(|e| match e.label.as_str() {
+        "cwd" => 0u8,
+        "txt" => 1u8,
+        _ if e.detail.contains("(LISTEN)") => 2u8,
+        _ if e.detail.starts_with("TCP ") || e.detail.starts_with("UDP ") => 3u8,
+        _ => 4u8,
+    });
+
     Ok(entries)
 }
 
