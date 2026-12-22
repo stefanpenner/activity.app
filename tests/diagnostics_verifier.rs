@@ -7,9 +7,11 @@
 //!   `sample`, and `leaks --forkCorpse --outputGraph` against a real child process.
 
 use activity_core::sys::inspector::{
-    build_privileged_diagnostic_spec, build_privileged_osascript_args, is_osascript_user_canceled,
-    run_footprint_vmmap_command, run_memgraph_capture_command, run_power_assertions_command,
-    run_sample_command, sanitize_filename_component, DiagnosticKind,
+    build_privileged_diagnostic_spec, build_privileged_osascript_args, build_xctrace_record_args,
+    is_osascript_user_canceled, run_codesign_entitlements_command, run_footprint_vmmap_command,
+    run_heap_summary_command, run_launchctl_services_command, run_listening_ports_command,
+    run_memgraph_capture_command, run_power_assertions_command, run_recent_logs_command,
+    run_sample_command, sanitize_filename_component, strip_ansi_escapes, DiagnosticKind,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -35,12 +37,35 @@ fn all_diagnostic_binaries_exist_and_specs_use_valid_macos_flags() {
         "/usr/bin/sample",
         "/usr/bin/footprint",
         "/usr/bin/vmmap",
+        "/usr/bin/heap",
         "/usr/bin/leaks",
         "/usr/bin/pmset",
+        "/usr/bin/log",
+        "/usr/bin/codesign",
+        "/usr/sbin/lsof",
+        "/usr/bin/networkQuality",
+        "/bin/launchctl",
         "/usr/bin/osascript",
     ] {
         assert_executable(bin);
     }
+
+    let xc = build_xctrace_record_args(1234, Path::new("/tmp/test.trace")).expect("xctrace args");
+    assert_eq!(
+        xc,
+        vec![
+            "record",
+            "--template",
+            "Time Profiler",
+            "--attach",
+            "1234",
+            "--time-limit",
+            "5s",
+            "--output",
+            "/tmp/test.trace",
+            "--quiet",
+        ]
+    );
 
     let spin = build_privileged_diagnostic_spec(DiagnosticKind::Spindump, 1700000001);
     assert_eq!(spin.binary_path, "/usr/sbin/spindump");
@@ -58,12 +83,21 @@ fn all_diagnostic_binaries_exist_and_specs_use_valid_macos_flags() {
 
     let tail = build_privileged_diagnostic_spec(DiagnosticKind::Tailspin, 1700000002);
     assert_eq!(tail.binary_path, "/usr/bin/tailspin");
-    assert!(tail.shell_cmd.contains("/usr/bin/tailspin enable"));
+    assert!(
+        tail.shell_cmd.contains("tailspin info") && tail.shell_cmd.contains("/bin/sleep 2"),
+        "tailspin must avoid resetting an already-enabled ring buffer and wait >=2s on first enable: {}",
+        tail.shell_cmd
+    );
     assert!(tail.shell_cmd.contains("/usr/bin/tailspin save -r "));
     assert!(!tail.shell_cmd.contains(" -o "), "tailspin save takes a positional output path, not -o");
     assert_eq!(
         tail.reveal_path.as_deref(),
         Some(Path::new("/tmp/activity-tailspin-1700000002.tailspin"))
+    );
+
+    assert_eq!(
+        strip_ansi_escapes("\x1b[1;31mERROR:\x1b[0m unable to save"),
+        "ERROR: unable to save"
     );
 
     let sysd = build_privileged_diagnostic_spec(DiagnosticKind::SystemDiagnostics, 1700000003);
@@ -143,6 +177,41 @@ fn live_zero_root_diagnostics_work_end_to_end() {
     assert!(
         sample_out.contains("Call graph:"),
         "expected real /usr/bin/sample call graph for child pid {pid}, got:\n{sample_out}"
+    );
+
+    // 5. Heap summary (-s -forkCorpse)
+    let heap_out = run_heap_summary_command(pid);
+    assert!(
+        heap_out.contains("Physical footprint:") && heap_out.contains("Analysis Tool:   /usr/bin/heap"),
+        "expected real /usr/bin/heap output for child pid {pid}, got:\n{heap_out}"
+    );
+
+    // 6. Code signature & entitlements
+    let cs_out = run_codesign_entitlements_command("/bin/sleep");
+    assert!(
+        cs_out.contains("Identifier=com.apple.sleep") && cs_out.contains("=== ENTITLEMENTS"),
+        "expected real codesign output for /bin/sleep, got:\n{cs_out}"
+    );
+
+    // 7. Recent Unified Logs (5m)
+    let log_out = run_recent_logs_command(pid);
+    assert!(
+        !log_out.contains("Failed to launch /usr/bin/log"),
+        "expected /usr/bin/log show to execute cleanly, got:\n{log_out}"
+    );
+
+    // 8. Listening Network Ports
+    let lsof_out = run_listening_ports_command();
+    assert!(
+        lsof_out.contains("LISTENING TCP PORTS") && !lsof_out.contains("Failed to launch"),
+        "expected lsof listening ports output, got:\n{lsof_out}"
+    );
+
+    // 9. LaunchAgents & Services (sorted with Running first)
+    let lc_out = run_launchctl_services_command();
+    assert!(
+        lc_out.contains("=== LAUNCHD SERVICES") && lc_out.contains("--- Running ---"),
+        "expected sorted launchctl services output, got:\n{lc_out}"
     );
 
     let _ = child.kill();

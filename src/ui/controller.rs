@@ -9,12 +9,14 @@
 
 use crate::model::{ColumnId, DockIconMode, SystemSnapshot, TabKind, UpdateInterval};
 use crate::sampler::{MainCallbackGate, SamplerHandle};
-use crate::sys::inspector::DiagnosticKind;
+use crate::sys::inspector::{is_xctrace_available, DiagnosticKind};
 use crate::tcb::view_state::FreezeToken;
 use crate::ui::actions::{
     capture_memgraph_for_target, confirm_and_quit_targets, copy_string_to_pasteboard,
-    open_footprint_viewer, open_power_assertions_viewer, open_sample_viewer,
-    prompt_and_send_signal, relaunch_elevated, reveal_in_finder, run_diagnostics_dialog,
+    open_codesign_viewer, open_footprint_viewer, open_heap_viewer, open_launchctl_viewer,
+    open_listening_ports_viewer, open_network_quality_viewer, open_power_assertions_viewer,
+    open_recent_logs_viewer, open_sample_viewer, prompt_and_send_signal,
+    record_instruments_for_target, relaunch_elevated, reveal_in_finder, run_diagnostics_dialog,
     show_about_panel, ActionTarget, SampleViewerWindow,
 };
 use crate::ui::bottom_panel::BottomPanel;
@@ -555,6 +557,86 @@ define_class!(
             }
         }
 
+        #[unsafe(method(contextHeap:))]
+        fn action_ctx_heap(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.take_menu_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                let w = Rc::new(open_heap_viewer(mtm, t.key, &t.name));
+                if headless {
+                    w.panel.orderOut(None);
+                }
+                self.ivars().sample_windows.borrow_mut().push(w);
+            }
+        }
+
+        #[unsafe(method(contextRecentLogs:))]
+        fn action_ctx_recent_logs(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.take_menu_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                let w = Rc::new(open_recent_logs_viewer(mtm, t.key, &t.name));
+                if headless {
+                    w.panel.orderOut(None);
+                }
+                self.ivars().sample_windows.borrow_mut().push(w);
+            }
+        }
+
+        #[unsafe(method(contextCodesign:))]
+        fn action_ctx_codesign(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.take_menu_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                if let Some(ref exe) = t.exe_path {
+                    let w = Rc::new(open_codesign_viewer(mtm, exe, &t.name));
+                    if headless {
+                        w.panel.orderOut(None);
+                    }
+                    self.ivars().sample_windows.borrow_mut().push(w);
+                }
+            }
+        }
+
+        #[unsafe(method(contextInstruments:))]
+        fn action_ctx_instruments(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            if self.ivars().state.borrow().headless_fuzz {
+                return;
+            }
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.take_menu_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                record_instruments_for_target(mtm, t.key, &t.name);
+            }
+        }
+
         #[unsafe(method(contextRevealFinder:))]
         fn action_ctx_reveal(&self, _sender: Option<&AnyObject>) {
             let targets = {
@@ -662,11 +744,124 @@ define_class!(
             }
         }
 
+        #[unsafe(method(menuHeapSelected:))]
+        fn action_menu_heap(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.capture_selected_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                let w = Rc::new(open_heap_viewer(mtm, t.key, &t.name));
+                if headless {
+                    w.panel.orderOut(None);
+                }
+                self.ivars().sample_windows.borrow_mut().push(w);
+            }
+        }
+
+        #[unsafe(method(menuRecentLogsSelected:))]
+        fn action_menu_recent_logs(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.capture_selected_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                let w = Rc::new(open_recent_logs_viewer(mtm, t.key, &t.name));
+                if headless {
+                    w.panel.orderOut(None);
+                }
+                self.ivars().sample_windows.borrow_mut().push(w);
+            }
+        }
+
+        #[unsafe(method(menuCodesignSelected:))]
+        fn action_menu_codesign(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.capture_selected_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                if let Some(ref exe) = t.exe_path {
+                    let w = Rc::new(open_codesign_viewer(mtm, exe, &t.name));
+                    if headless {
+                        w.panel.orderOut(None);
+                    }
+                    self.ivars().sample_windows.borrow_mut().push(w);
+                }
+            }
+        }
+
+        #[unsafe(method(menuInstrumentsSelected:))]
+        fn action_menu_instruments(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            if self.ivars().state.borrow().headless_fuzz {
+                return;
+            }
+            let targets = {
+                let st = self.ivars().state.borrow();
+                st.table
+                    .as_ref()
+                    .map(|t| t.capture_selected_targets())
+                    .unwrap_or_default()
+            };
+            if let Some(t) = targets.first() {
+                record_instruments_for_target(mtm, t.key, &t.name);
+            }
+        }
+
+        #[unsafe(method(menuListeningPorts:))]
+        fn action_listening_ports(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let w = Rc::new(open_listening_ports_viewer(mtm));
+            if headless {
+                w.panel.orderOut(None);
+            }
+            self.ivars().sample_windows.borrow_mut().push(w);
+        }
+
         #[unsafe(method(menuPowerAssertions:))]
         fn action_power_assertions(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
             let headless = self.ivars().state.borrow().headless_fuzz;
             let w = Rc::new(open_power_assertions_viewer(mtm));
+            if headless {
+                w.panel.orderOut(None);
+            }
+            self.ivars().sample_windows.borrow_mut().push(w);
+        }
+
+        #[unsafe(method(menuNetworkQuality:))]
+        fn action_network_quality(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let w = Rc::new(open_network_quality_viewer(mtm));
+            if headless {
+                w.panel.orderOut(None);
+            }
+            self.ivars().sample_windows.borrow_mut().push(w);
+        }
+
+        #[unsafe(method(menuLaunchctlServices:))]
+        fn action_launchctl_services(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            let w = Rc::new(open_launchctl_viewer(mtm));
             if headless {
                 w.panel.orderOut(None);
             }
@@ -1474,9 +1669,10 @@ impl AppController {
         search.setPlaceholderString(Some(&NSString::from_str("Search")));
         unsafe { search.setDelegate(Some(ProtocolObject::from_ref(self))) };
 
-        // Full Oracle Actions (•••) Popup Menu
+        // Clean, zero-redundancy Actions (•••) Popup Menu with native macOS 14+ section headers
+        // and crisp submenus (Memory ▸, Apple Diagnostics ▸). Quit stays on the dedicated (x) button.
         let actions_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Actions"));
-        let add_act = |title: &str, action: objc2::runtime::Sel| {
+        let add_to = |menu: &NSMenu, title: &str, action: objc2::runtime::Sel| {
             let mi = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     mtm.alloc(),
@@ -1486,25 +1682,58 @@ impl AppController {
                 )
             };
             unsafe { mi.setTarget(Some(owner)) };
-            actions_menu.addItem(&mi);
+            menu.addItem(&mi);
         };
-        add_act("Sample Process", sel!(menuSampleSelected:));
-        add_act("Memory Footprint & VM Map", sel!(menuFootprintSelected:));
-        add_act("Capture Memory Graph (.memgraph)…", sel!(menuCaptureMemgraph:));
+        let add_section = |menu: &NSMenu, title: &str| {
+            let hdr = NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(title), mtm);
+            menu.addItem(&hdr);
+        };
+        let add_submenu = |parent: &NSMenu, title: &str, sub: &NSMenu| {
+            let mi = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str(title),
+                    None,
+                    &NSString::from_str(""),
+                )
+            };
+            mi.setSubmenu(Some(sub));
+            parent.addItem(&mi);
+        };
+
+        add_section(&actions_menu, "Selected Process");
+        add_to(&actions_menu, "Inspect Process", sel!(toolbarInspect:));
+        add_to(&actions_menu, "Sample Process (2s)", sel!(menuSampleSelected:));
+        add_to(&actions_menu, "Recent Unified Logs (5m)", sel!(menuRecentLogsSelected:));
+        add_to(&actions_menu, "Code Signature & Entitlements", sel!(menuCodesignSelected:));
+        let mem_sub = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Memory"));
+        add_to(&mem_sub, "Memory Footprint & VM Map", sel!(menuFootprintSelected:));
+        add_to(&mem_sub, "Heap Allocations (Top Classes)", sel!(menuHeapSelected:));
+        add_to(&mem_sub, "Capture Memory Graph (.memgraph)…", sel!(menuCaptureMemgraph:));
+        add_submenu(&actions_menu, "Memory", &mem_sub);
+        if is_xctrace_available() {
+            add_to(&actions_menu, "Record in Instruments (5s)…", sel!(menuInstrumentsSelected:));
+        }
+        add_to(&actions_menu, "Send Signal to Process…", sel!(menuSendSignal:));
+        add_to(&actions_menu, "Show in Finder", sel!(menuRevealSelected:));
+
         actions_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_act("Spindump (System-Wide)", sel!(menuRunSpindump:));
-        add_act("Tailspin Flight Recorder…", sel!(menuRunTailspin:));
-        add_act("Power Assertions & Sleep Blockers", sel!(menuPowerAssertions:));
-        add_act("System Diagnostics…", sel!(menuRunSysDiag:));
-        add_act("Spotlight Diagnostics…", sel!(menuRunSpotlightDiag:));
-        actions_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_act("Inspect Process", sel!(toolbarInspect:));
-        add_act("Quit Process…", sel!(toolbarStop:));
-        add_act("Send Signal to Process…", sel!(menuSendSignal:));
-        add_act("Show in Finder", sel!(menuRevealSelected:));
+        add_section(&actions_menu, "System");
+        add_to(&actions_menu, "Listening Network Ports", sel!(menuListeningPorts:));
+        add_to(&actions_menu, "Power Assertions & Sleep Blockers", sel!(menuPowerAssertions:));
+        add_to(&actions_menu, "Network Quality (RPM)", sel!(menuNetworkQuality:));
+        add_to(&actions_menu, "LaunchAgents & Services", sel!(menuLaunchctlServices:));
+
+        let diag_sub = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Apple Diagnostics"));
+        add_to(&diag_sub, "Spindump (System-Wide)…", sel!(menuRunSpindump:));
+        add_to(&diag_sub, "Tailspin Flight Recorder…", sel!(menuRunTailspin:));
+        add_to(&diag_sub, "System Diagnostics (sysdiagnose)…", sel!(menuRunSysDiag:));
+        add_to(&diag_sub, "Spotlight Diagnostics (mddiagnose)…", sel!(menuRunSpotlightDiag:));
+        add_submenu(&actions_menu, "Apple Diagnostics", &diag_sub);
+
         if unsafe { libc::geteuid() != 0 } {
             actions_menu.addItem(&NSMenuItem::separatorItem(mtm));
-            add_act("Relaunch Elevated (Root Metrics)…", sel!(menuRelaunchElevated:));
+            add_to(&actions_menu, "Relaunch Elevated (Root Metrics)…", sel!(menuRelaunchElevated:));
         }
 
         // 3. Root Layout: ProcessTable (top, flexible) + Single-Canvas BottomFooterView (117pt)
@@ -1897,14 +2126,47 @@ impl AppController {
             Some(owner),
         );
         mk_item(&view_menu, "Send Signal to Process…", sel!(menuSendSignal:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Sample Process", sel!(menuSampleSelected:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Memory Footprint & VM Map", sel!(menuFootprintSelected:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Capture Memory Graph (.memgraph)…", sel!(menuCaptureMemgraph:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Run Spindump (System-Wide)", sel!(menuRunSpindump:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Capture Tailspin Flight Recorder…", sel!(menuRunTailspin:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Power Assertions & Sleep Blockers", sel!(menuPowerAssertions:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Run System Diagnostics…", sel!(menuRunSysDiag:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Spotlight Diagnostics…", sel!(menuRunSpotlightDiag:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Sample Process (2s)", sel!(menuSampleSelected:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Recent Unified Logs (5m)", sel!(menuRecentLogsSelected:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Code Signature & Entitlements", sel!(menuCodesignSelected:), "", None, 0, Some(owner));
+        let view_mem_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Memory Diagnostics"),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        let view_mem_sub = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Memory Diagnostics"));
+        mk_item(&view_mem_sub, "Memory Footprint & VM Map", sel!(menuFootprintSelected:), "", None, 0, Some(owner));
+        mk_item(&view_mem_sub, "Heap Allocations (Top Classes)", sel!(menuHeapSelected:), "", None, 0, Some(owner));
+        mk_item(&view_mem_sub, "Capture Memory Graph (.memgraph)…", sel!(menuCaptureMemgraph:), "", None, 0, Some(owner));
+        view_mem_item.setSubmenu(Some(&view_mem_sub));
+        view_menu.addItem(&view_mem_item);
+        if is_xctrace_available() {
+            mk_item(&view_menu, "Record in Instruments (5s)…", sel!(menuInstrumentsSelected:), "", None, 0, Some(owner));
+        }
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let view_sys_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("System Diagnostics"),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        let view_sys_sub = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("System Diagnostics"));
+        mk_item(&view_sys_sub, "Listening Network Ports", sel!(menuListeningPorts:), "", None, 0, Some(owner));
+        mk_item(&view_sys_sub, "Power Assertions & Sleep Blockers", sel!(menuPowerAssertions:), "", None, 0, Some(owner));
+        mk_item(&view_sys_sub, "Network Quality (RPM)", sel!(menuNetworkQuality:), "", None, 0, Some(owner));
+        mk_item(&view_sys_sub, "LaunchAgents & Services", sel!(menuLaunchctlServices:), "", None, 0, Some(owner));
+        view_sys_sub.addItem(&NSMenuItem::separatorItem(mtm));
+        mk_item(&view_sys_sub, "Spindump (System-Wide)…", sel!(menuRunSpindump:), "", None, 0, Some(owner));
+        mk_item(&view_sys_sub, "Tailspin Flight Recorder…", sel!(menuRunTailspin:), "", None, 0, Some(owner));
+        mk_item(&view_sys_sub, "System Diagnostics (sysdiagnose)…", sel!(menuRunSysDiag:), "", None, 0, Some(owner));
+        mk_item(&view_sys_sub, "Spotlight Diagnostics (mddiagnose)…", sel!(menuRunSpotlightDiag:), "", None, 0, Some(owner));
+        view_sys_item.setSubmenu(Some(&view_sys_sub));
+        view_menu.addItem(&view_sys_item);
         mk_item(&view_menu, "Clear CPU History", sel!(menuClearCpuHistory:), "", None, 0, Some(owner));
 
         // 5. Window Menu

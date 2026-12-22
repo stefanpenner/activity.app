@@ -365,6 +365,194 @@ pub fn run_power_assertions_command() -> String {
     )
 }
 
+/// Captures the last 5 minutes of macOS Unified Logs for a specific PID via `/usr/bin/log`.
+pub fn run_recent_logs_command(pid: i32) -> String {
+    let pred = format!("processID == {pid}");
+    let output = Command::new("/usr/bin/log")
+        .args(["show", "--last", "5m", "--predicate", &pred, "--style", "compact"])
+        .output();
+    format_command_output(
+        "/usr/bin/log show",
+        output,
+        "no unified log entries for this process in the last 5 minutes",
+    )
+}
+
+/// Inspects code signature, hardened runtime, Team ID, and entitlements for an executable
+/// via `/usr/bin/codesign -dvvv --entitlements -`.
+pub fn run_codesign_entitlements_command(exe_path: &str) -> String {
+    let output = Command::new("/usr/bin/codesign")
+        .args(["-dvvv", "--entitlements", "-", exe_path])
+        .output();
+    match output {
+        Ok(out) => {
+            // `codesign -dvvv` writes signature metadata to stderr and entitlements XML to stdout.
+            let sig = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let ent = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let mut body = String::new();
+            body.push_str("=== CODE SIGNATURE (codesign -dvvv) ===\n");
+            if sig.is_empty() {
+                body.push_str("(no signature details returned)\n");
+            } else {
+                body.push_str(&sig);
+                body.push('\n');
+            }
+            body.push_str("\n=== ENTITLEMENTS (--entitlements -) ===\n");
+            if ent.is_empty() {
+                body.push_str("(none / unsigned)\n");
+            } else {
+                body.push_str(&ent);
+                body.push('\n');
+            }
+            body
+        }
+        Err(e) => format!("Failed to launch /usr/bin/codesign: {e}"),
+    }
+}
+
+/// Runs `/usr/bin/heap -s -forkCorpse <pid>` to summarize top ObjC/Swift/C++ heap classes
+/// by total allocation size without pausing the target process.
+pub fn run_heap_summary_command(pid: i32) -> String {
+    let output = Command::new("/usr/bin/heap")
+        .args(["-s", "-forkCorpse", &pid.to_string()])
+        .output();
+    format_command_output(
+        "/usr/bin/heap -s -forkCorpse",
+        output,
+        "process may require elevated privileges or SIP opt-out",
+    )
+}
+
+/// Lists all TCP listening sockets across processes via `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN`.
+pub fn run_listening_ports_command() -> String {
+    let output = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-iTCP", "-sTCP:LISTEN"])
+        .output();
+    let txt = format_command_output(
+        "/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN",
+        output,
+        "no listening TCP sockets visible for current user",
+    );
+    format!("=== LISTENING TCP PORTS (lsof -nP -iTCP -sTCP:LISTEN) ===\n{txt}")
+}
+
+/// Runs Apple's built-in `/usr/bin/networkQuality -v` throughput & Responsiveness (RPM) test.
+pub fn run_network_quality_command() -> String {
+    let output = Command::new("/usr/bin/networkQuality").args(["-v"]).output();
+    format_command_output(
+        "/usr/bin/networkQuality -v",
+        output,
+        "network unavailable or offline",
+    )
+}
+
+/// Lists LaunchAgents & user background services via `/bin/launchctl list`, sorted with
+/// actively running jobs first, then failed non-zero exit statuses, then idle labels.
+pub fn run_launchctl_services_command() -> String {
+    let output = Command::new("/bin/launchctl").args(["list"]).output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let mut lines = raw.lines();
+            let header = lines.next().unwrap_or("PID\tStatus\tLabel");
+            let mut running = Vec::new();
+            let mut failed = Vec::new();
+            let mut idle = Vec::new();
+            for line in lines {
+                let mut cols = line.split('\t');
+                let pid = cols.next().unwrap_or("-");
+                let status = cols.next().unwrap_or("0");
+                if pid != "-" {
+                    running.push(line);
+                } else if status != "0" {
+                    failed.push(line);
+                } else {
+                    idle.push(line);
+                }
+            }
+            let mut out_s = format!(
+                "=== LAUNCHD SERVICES (running: {}, exited non-zero: {}, idle: {}) ===\n",
+                running.len(),
+                failed.len(),
+                idle.len()
+            );
+            out_s.push_str(header);
+            out_s.push('\n');
+            out_s.push_str("\n--- Running ---\n");
+            for l in &running {
+                out_s.push_str(l);
+                out_s.push('\n');
+            }
+            if !failed.is_empty() {
+                out_s.push_str("\n--- Last Exit Non-Zero ---\n");
+                for l in &failed {
+                    out_s.push_str(l);
+                    out_s.push('\n');
+                }
+            }
+            out_s.push_str("\n--- Idle / On-Demand ---\n");
+            for l in &idle {
+                out_s.push_str(l);
+                out_s.push('\n');
+            }
+            out_s
+        }
+        other => format_command_output("/bin/launchctl list", other, "unavailable"),
+    }
+}
+
+/// Returns true if Apple's `xctrace` (Xcode / Instruments CLI) is installed and ready.
+pub fn is_xctrace_available() -> bool {
+    std::path::Path::new("/usr/bin/xctrace").exists()
+        && std::path::Path::new("/Applications/Xcode.app/Contents/Applications/Instruments.app")
+            .exists()
+}
+
+/// Builds verified `/usr/bin/xctrace record` arguments for a 5-second Time Profiler trace.
+pub fn build_xctrace_record_args(pid: i32, out_path: &std::path::Path) -> Result<Vec<String>, &'static str> {
+    let out_str = out_path
+        .to_str()
+        .ok_or("Trace output path is not valid UTF-8.")?;
+    Ok(vec![
+        "record".to_string(),
+        "--template".to_string(),
+        "Time Profiler".to_string(),
+        "--attach".to_string(),
+        pid.to_string(),
+        "--time-limit".to_string(),
+        "5s".to_string(),
+        "--output".to_string(),
+        out_str.to_string(),
+        "--quiet".to_string(),
+    ])
+}
+
+/// Records a 5-second Time Profiler `.trace` bundle via `/usr/bin/xctrace`.
+pub fn run_xctrace_time_profiler_command(
+    pid: i32,
+    out_path: &std::path::Path,
+) -> Result<(), String> {
+    let args = build_xctrace_record_args(pid, out_path).map_err(|e| e.to_string())?;
+    let output = Command::new("/usr/bin/xctrace")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("Failed to launch /usr/bin/xctrace: {e}"))?;
+    if output.status.success() && out_path.exists() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("xctrace exited with status {}", output.status)
+        };
+        Err(detail)
+    }
+}
+
 fn format_command_output(
     label: &str,
     output: std::io::Result<std::process::Output>,
@@ -462,8 +650,10 @@ pub fn build_privileged_diagnostic_spec(
             let out_path = std::path::PathBuf::from(format!(
                 "/tmp/activity-tailspin-{timestamp_secs}.tailspin"
             ));
+            // Never call `tailspin enable` if already enabled — re-applying config resets
+            // the kernel ring buffer and causes `tailspin save` to fail (< 0.5s minimum).
             let shell_cmd = format!(
-                "/usr/bin/tailspin enable && /usr/bin/tailspin save -r 'Activity.app capture' '{}'",
+                "if ! /usr/bin/tailspin info | /usr/bin/grep -q 'has been enabled'; then /usr/bin/tailspin enable && /bin/sleep 2; fi && /usr/bin/tailspin save -r 'Activity.app capture' '{}'",
                 out_path.display()
             );
             PrivilegedDiagnosticSpec {
@@ -471,7 +661,7 @@ pub fn build_privileged_diagnostic_spec(
                 binary_path: "/usr/bin/tailspin",
                 title: "Capture Tailspin Flight Recorder?",
                 info: format!(
-                    "Dumps macOS's kernel flight recorder ring buffer (enables tailspin if disabled) to {} and reveals it in Finder (double-click to open in Instruments). Administrator privileges are required.",
+                    "Dumps macOS's kernel flight recorder ring buffer (enables tailspin and records 2s if previously disabled) to {} and reveals it in Finder (double-click to open in Instruments). Administrator privileges are required.",
                     out_path.display()
                 ),
                 shell_cmd,
@@ -522,4 +712,24 @@ pub fn build_privileged_osascript_args(shell_cmd: &str) -> Result<Vec<String>, &
 /// the macOS administrator authorization prompt (`-128` / `User canceled`).
 pub fn is_osascript_user_canceled(stderr: &str) -> bool {
     stderr.contains("(-128)") || stderr.contains("User canceled")
+}
+
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[1;31m`, `\x1b[0m`) from CLI error output
+/// so native AppKit alerts display clean readable text.
+pub fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq in chars.by_ref() {
+                if ('@'..='~').contains(&seq) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

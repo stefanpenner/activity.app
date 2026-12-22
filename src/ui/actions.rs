@@ -12,8 +12,11 @@
 use crate::model::ProcessRow;
 use crate::sys::inspector::{
     build_privileged_diagnostic_spec, build_privileged_osascript_args, is_osascript_user_canceled,
-    run_footprint_vmmap_command, run_memgraph_capture_command, run_power_assertions_command,
-    run_sample_command, sanitize_filename_component, DiagnosticKind,
+    run_codesign_entitlements_command, run_footprint_vmmap_command, run_heap_summary_command,
+    run_launchctl_services_command, run_listening_ports_command, run_memgraph_capture_command,
+    run_network_quality_command, run_power_assertions_command, run_recent_logs_command,
+    run_sample_command, run_xctrace_time_profiler_command, sanitize_filename_component,
+    strip_ansi_escapes, DiagnosticKind,
 };
 use crate::tcb::identity::{verified_signal, verify_mach_incarnation, ProcKey, SignalError};
 use objc2::rc::Retained;
@@ -237,52 +240,91 @@ pub fn reveal_in_finder(exe_path: Option<&str>) {
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&arr);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DiagnosticViewerMode {
     Sample(ProcKey),
     FootprintVmmap(ProcKey),
+    HeapSummary(ProcKey),
+    RecentLogs(ProcKey),
+    Codesign(String),
+    ListeningPorts,
     PowerAssertions,
+    NetworkQuality,
+    LaunchctlServices,
 }
 
 impl DiagnosticViewerMode {
-    fn window_title(self, name: &str) -> String {
+    fn window_title(&self, name: &str) -> String {
         match self {
             Self::Sample(k) => format!("Sample of {name} ({})", k.pid()),
             Self::FootprintVmmap(k) => format!("Memory Footprint & VM Map — {name} ({})", k.pid()),
+            Self::HeapSummary(k) => format!("Heap Allocations — {name} ({})", k.pid()),
+            Self::RecentLogs(k) => format!("Unified Logs (Last 5m) — {name} ({})", k.pid()),
+            Self::Codesign(_) => format!("Code Signature & Entitlements — {name}"),
+            Self::ListeningPorts => "Listening Network Ports".to_string(),
             Self::PowerAssertions => "Power Assertions & Sleep Blockers".to_string(),
+            Self::NetworkQuality => "Network Quality & Responsiveness (RPM)".to_string(),
+            Self::LaunchctlServices => "LaunchAgents & Background Services".to_string(),
         }
     }
 
-    fn default_filename(self, name: &str) -> String {
+    fn default_filename(&self, name: &str) -> String {
         match self {
             Self::Sample(k) => format!("Sample of {name} ({}).txt", k.pid()),
             Self::FootprintVmmap(k) => format!("Footprint of {name} ({}).txt", k.pid()),
+            Self::HeapSummary(k) => format!("Heap of {name} ({}).txt", k.pid()),
+            Self::RecentLogs(k) => format!("Logs of {name} ({}).txt", k.pid()),
+            Self::Codesign(_) => format!("Codesign of {name}.txt"),
+            Self::ListeningPorts => "Listening Ports.txt".to_string(),
             Self::PowerAssertions => "Power Assertions.txt".to_string(),
+            Self::NetworkQuality => "Network Quality.txt".to_string(),
+            Self::LaunchctlServices => "LaunchAgents.txt".to_string(),
         }
     }
 
-    fn loading_message(self, name: &str) -> String {
+    fn loading_message(&self, name: &str) -> String {
         match self {
             Self::Sample(k) => format!("Sampling {name} (PID {}) for 2 seconds… Please wait.", k.pid()),
             Self::FootprintVmmap(k) => format!(
                 "Inspecting memory footprint & VM map for {name} (PID {}) via kernel corpse…",
                 k.pid()
             ),
+            Self::HeapSummary(k) => format!(
+                "Scanning top ObjC / Swift / C++ heap classes for {name} (PID {}) via kernel corpse…",
+                k.pid()
+            ),
+            Self::RecentLogs(k) => format!(
+                "Querying macOS Unified Logs (last 5 minutes) for {name} (PID {})…",
+                k.pid()
+            ),
+            Self::Codesign(p) => format!("Inspecting code signature & entitlements for {p}…"),
+            Self::ListeningPorts => "Listing listening TCP sockets (lsof -nP -iTCP -sTCP:LISTEN)…".to_string(),
             Self::PowerAssertions => "Reading macOS power assertions & thermal state…".to_string(),
+            Self::NetworkQuality => "Running Apple networkQuality throughput & RPM test (~5–10 seconds)…".to_string(),
+            Self::LaunchctlServices => "Listing user LaunchAgents & services (launchctl list)…".to_string(),
         }
     }
 
-    fn run_blocking(self) -> String {
+    fn run_blocking(&self) -> String {
         match self {
-            Self::Sample(key) => match verify_sample_target(key) {
+            Self::Sample(key) => match verify_sample_target(*key) {
                 Ok(pid) => run_sample_command(pid, 2),
                 Err(msg) => format!("Cannot sample process (PID {}): {msg}", key.pid()),
             },
-            Self::FootprintVmmap(key) => match verify_sample_target(key) {
+            Self::FootprintVmmap(key) => match verify_sample_target(*key) {
                 Ok(pid) => run_footprint_vmmap_command(pid),
                 Err(msg) => format!("Cannot inspect footprint (PID {}): {msg}", key.pid()),
             },
+            Self::HeapSummary(key) => match verify_sample_target(*key) {
+                Ok(pid) => run_heap_summary_command(pid),
+                Err(msg) => format!("Cannot inspect heap (PID {}): {msg}", key.pid()),
+            },
+            Self::RecentLogs(key) => run_recent_logs_command(key.pid()),
+            Self::Codesign(path) => run_codesign_entitlements_command(path),
+            Self::ListeningPorts => run_listening_ports_command(),
             Self::PowerAssertions => run_power_assertions_command(),
+            Self::NetworkQuality => run_network_quality_command(),
+            Self::LaunchctlServices => run_launchctl_services_command(),
         }
     }
 }
@@ -331,7 +373,7 @@ define_class!(
         fn refresh_sample(&self, _sender: Option<&objc2::runtime::AnyObject>) {
             let tv_opt = self.ivars().text_view.borrow().clone();
             let Some(tv) = tv_opt else { return };
-            let mode = self.ivars().mode;
+            let mode = self.ivars().mode.clone();
             let generation = self.ivars().latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
             tv.setString(&NSString::from_str(&mode.loading_message(&self.ivars().name)));
             spawn_diagnostic_into_textview(tv, mode, generation, Arc::clone(&self.ivars().latest_gen));
@@ -521,9 +563,134 @@ pub fn open_footprint_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) ->
     open_diagnostic_viewer(mtm, DiagnosticViewerMode::FootprintVmmap(key), name)
 }
 
+/// Opens a zero-root Heap Allocations viewer (`heap -s -forkCorpse`).
+pub fn open_heap_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> SampleViewerWindow {
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::HeapSummary(key), name)
+}
+
+/// Opens a zero-root Unified Logs viewer for the last 5 minutes of the target PID.
+pub fn open_recent_logs_viewer(mtm: MainThreadMarker, key: ProcKey, name: &str) -> SampleViewerWindow {
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::RecentLogs(key), name)
+}
+
+/// Opens a zero-root Code Signature & Entitlements viewer (`codesign -dvvv --entitlements -`).
+pub fn open_codesign_viewer(mtm: MainThreadMarker, exe_path: &str, name: &str) -> SampleViewerWindow {
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::Codesign(exe_path.to_string()), name)
+}
+
+/// Opens an instant zero-root Listening Network Ports viewer (`lsof -nP -iTCP -sTCP:LISTEN`).
+pub fn open_listening_ports_viewer(mtm: MainThreadMarker) -> SampleViewerWindow {
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::ListeningPorts, "System")
+}
+
 /// Opens an instant zero-root Power Assertions & Sleep Blockers viewer (`pmset -g assertions/therm/batt`).
 pub fn open_power_assertions_viewer(mtm: MainThreadMarker) -> SampleViewerWindow {
     open_diagnostic_viewer(mtm, DiagnosticViewerMode::PowerAssertions, "System")
+}
+
+/// Opens an Apple Network Quality & Responsiveness (RPM) viewer (`networkQuality -v`).
+pub fn open_network_quality_viewer(mtm: MainThreadMarker) -> SampleViewerWindow {
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::NetworkQuality, "System")
+}
+
+/// Opens a sorted LaunchAgents & Background Services viewer (`launchctl list`).
+pub fn open_launchctl_viewer(mtm: MainThreadMarker) -> SampleViewerWindow {
+    open_diagnostic_viewer(mtm, DiagnosticViewerMode::LaunchctlServices, "System")
+}
+
+/// Records a 5-second Time Profiler `.trace` via `/usr/bin/xctrace` and opens it in Instruments.
+pub fn record_instruments_for_target(mtm: MainThreadMarker, key: ProcKey, name: &str) {
+    let safe_name = sanitize_filename_component(name);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let out_path = std::path::PathBuf::from(format!(
+        "/tmp/Activity-{safe_name}-{}-{ts}.trace",
+        key.pid()
+    ));
+
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&format!(
+        "Record 5s Time Profiler for “{name}”?"
+    )));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "Runs /usr/bin/xctrace Time Profiler for 5 seconds, saves {}, and opens it in Instruments.",
+        out_path.display()
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("Record"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    if alert.runModal() != NSAlertFirstButtonReturn {
+        return;
+    }
+
+    let proc_name = name.to_string();
+    std::thread::spawn(move || {
+        let res = match verify_sample_target(key) {
+            Ok(pid) => run_xctrace_time_profiler_command(pid, &out_path).map(|()| out_path),
+            Err(msg) => Err(msg.to_string()),
+        };
+        dispatch_diagnostic_open_or_reveal(
+            format!("Instruments Capture Failed ({proc_name})"),
+            res,
+        );
+    });
+}
+
+fn dispatch_diagnostic_open_or_reveal(
+    error_title: String,
+    result: Result<std::path::PathBuf, String>,
+) {
+    struct OpenResult {
+        error_title: String,
+        result: Result<std::path::PathBuf, String>,
+    }
+    extern "C" fn on_open_done(ctx: *mut std::ffi::c_void) {
+        objc2::rc::autoreleasepool(|_| {
+            let done = unsafe { Box::from_raw(ctx as *mut OpenResult) };
+            match done.result {
+                Ok(path) => {
+                    if path.exists() {
+                        if let Some(s) = path.to_str() {
+                            let url = NSURL::fileURLWithPath(&NSString::from_str(s));
+                            if !NSWorkspace::sharedWorkspace().openURL(&url) {
+                                reveal_in_finder(Some(s));
+                            }
+                        }
+                    }
+                }
+                Err(msg) => {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        let err_alert = NSAlert::new(mtm);
+                        err_alert.setAlertStyle(NSAlertStyle::Critical);
+                        err_alert.setMessageText(&NSString::from_str(&done.error_title));
+                        let clean_msg = strip_ansi_escapes(&msg);
+                        err_alert.setInformativeText(&NSString::from_str(&clean_msg));
+                        err_alert.runModal();
+                    }
+                }
+            }
+        });
+    }
+    unsafe extern "C" {
+        static _dispatch_main_q: std::ffi::c_void;
+        fn dispatch_async_f(
+            queue: *const std::ffi::c_void,
+            context: *mut std::ffi::c_void,
+            work: extern "C" fn(*mut std::ffi::c_void),
+        );
+    }
+    let boxed = Box::new(OpenResult {
+        error_title,
+        result,
+    });
+    unsafe {
+        dispatch_async_f(
+            &_dispatch_main_q as *const std::ffi::c_void,
+            Box::into_raw(boxed).cast(),
+            on_open_done,
+        );
+    }
 }
 
 fn open_diagnostic_viewer(
@@ -573,7 +740,7 @@ fn open_diagnostic_viewer(
     let latest_gen = Arc::new(AtomicU64::new(1));
     let handler = SampleViewerHandler::new(
         mtm,
-        mode,
+        mode.clone(),
         name.to_string(),
         Arc::clone(&latest_gen),
         text_view.clone(),
@@ -677,7 +844,8 @@ fn dispatch_diagnostic_completion(
                         let err_alert = NSAlert::new(mtm);
                         err_alert.setAlertStyle(NSAlertStyle::Critical);
                         err_alert.setMessageText(&NSString::from_str(&done.error_title));
-                        err_alert.setInformativeText(&NSString::from_str(&msg));
+                        let clean_msg = strip_ansi_escapes(&msg);
+                        err_alert.setInformativeText(&NSString::from_str(&clean_msg));
                         err_alert.runModal();
                     }
                 }

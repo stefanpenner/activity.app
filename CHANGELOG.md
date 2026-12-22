@@ -2,6 +2,20 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.3] - 2026-12-21
+
+### Added & Fixed
+- **Reorganized Actions (`•••`), View, and Row Context Menus**: Introduced native macOS 14+ `Selected Process` / `System` section headers, grouped memory tools under **`Memory ▸`** and privileged Apple capture tools under **`Apple Diagnostics ▸`**, and removed duplicate `Quit Process…` from `•••` (already on the dedicated toolbar button).
+- **7 new zero-root macOS 27 diagnostic tools**:
+  - **Recent Unified Logs (5m)** (`/usr/bin/log show --last 5m`)
+  - **Code Signature & Entitlements** (`/usr/bin/codesign -dvvv --entitlements -`)
+  - **Heap Allocations (Top Classes)** (`/usr/bin/heap -s -forkCorpse`)
+  - **Record in Instruments (5s)…** (`/usr/bin/xctrace record --template 'Time Profiler'`, shown when Xcode/Instruments is installed)
+  - **Listening Network Ports** (`/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN`)
+  - **Network Quality (RPM)** (`/usr/bin/networkQuality -v`)
+  - **LaunchAgents & Services** (`/bin/launchctl list`, sorted running-first)
+- **Tailspin Flight Recorder fix**: Checks `tailspin info` before calling `tailspin enable` so an already-enabled ring buffer is never reset, waits 2 seconds after first-time enablement so `tailspin save` always clears `tailspind`'s 0.5s minimum duration, and strips ANSI color escape sequences from CLI error alerts.
+
 ## [0.1.2] - 2026-12-21
 
 ### Added & Fixed

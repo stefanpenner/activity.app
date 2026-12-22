@@ -1232,7 +1232,7 @@ impl ProcessTable {
         let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Process"));
         menu.setAutoenablesItems(false);
         menu.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*delegate)));
-        let add_item = |title: &str, action: objc2::runtime::Sel| {
+        let add_to = |m: &NSMenu, title: &str, action: objc2::runtime::Sel| {
             let mi = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     mtm.alloc(),
@@ -1242,19 +1242,36 @@ impl ProcessTable {
                 )
             };
             unsafe { mi.setTarget(Some(controller_target)) };
-            menu.addItem(&mi);
+            m.addItem(&mi);
         };
-        add_item("Inspect Process", sel!(contextInspect:));
-        add_item("Sample Process", sel!(contextSample:));
-        add_item("Memory Footprint & VM Map", sel!(contextFootprint:));
-        add_item("Capture Memory Graph (.memgraph)…", sel!(contextMemgraph:));
+        add_to(&menu, "Inspect Process", sel!(contextInspect:));
+        add_to(&menu, "Sample Process (2s)", sel!(contextSample:));
+        add_to(&menu, "Recent Unified Logs (5m)", sel!(contextRecentLogs:));
+        add_to(&menu, "Code Signature & Entitlements", sel!(contextCodesign:));
+        let mem_sub = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Memory"));
+        add_to(&mem_sub, "Memory Footprint & VM Map", sel!(contextFootprint:));
+        add_to(&mem_sub, "Heap Allocations (Top Classes)", sel!(contextHeap:));
+        add_to(&mem_sub, "Capture Memory Graph (.memgraph)…", sel!(contextMemgraph:));
+        let mem_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Memory"),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        mem_item.setSubmenu(Some(&mem_sub));
+        menu.addItem(&mem_item);
+        if crate::sys::inspector::is_xctrace_available() {
+            add_to(&menu, "Record in Instruments (5s)…", sel!(contextInstruments:));
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_item("Quit / Force Quit…", sel!(contextQuit:));
-        add_item("Send Signal to Process…", sel!(contextSendSignal:));
+        add_to(&menu, "Quit / Force Quit…", sel!(contextQuit:));
+        add_to(&menu, "Send Signal to Process…", sel!(contextSendSignal:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_item("Show in Finder", sel!(contextRevealFinder:));
-        add_item("Copy PID", sel!(contextCopyPid:));
-        add_item("Copy Executable Path", sel!(contextCopyPath:));
+        add_to(&menu, "Show in Finder", sel!(contextRevealFinder:));
+        add_to(&menu, "Copy PID", sel!(contextCopyPid:));
+        add_to(&menu, "Copy Executable Path", sel!(contextCopyPath:));
         unsafe { outline.setMenu(Some(&menu)) };
 
         scroll.setDocumentView(Some(&outline));
