@@ -1,0 +1,61 @@
+[package]
+name = "activity-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Absurdly fast, tiny, native macOS Activity Monitor in Rust"
+
+[lib]
+name = "activity_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "activity-rs"
+path = "src/main.rs"
+
+[[test]]
+name = "ui_interaction_fuzzer"
+required-features = ["ui-fuzzer"]
+
+[features]
+default = []
+ui-fuzzer = []
+
+[dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "alloc", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary",
+    "NSEnumerator", "NSGeometry", "NSIndexSet", "NSNotification",
+    "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSString", "NSURL",
+    "NSUserDefaults", "NSValue", "NSAttributedString", "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "alloc", "libc", "NSActionCell", "NSAlert", "NSAnimationContext", "NSApplication", "NSBezierPath", "NSButton",
+    "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSDockTile", "NSEvent", "NSFont",
+    "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSImageView",
+    "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSMenuToolbarItem", "NSOutlineView", "NSPanel", "NSResponder",
+    "NSRunningApplication", "NSScreen", "NSScrollView", "NSSearchField", "NSSearchToolbarItem",
+    "NSSegmentedControl", "NSSplitView", "NSStackView", "NSTabView",
+    "NSTabViewItem", "NSTableCellView", "NSTableColumn", "NSTableHeaderCell", "NSTableHeaderView",
+    "NSTableRowView", "NSTableView", "NSText", "NSTextField", "NSTextFieldCell", "NSTextView",
+    "NSToolbar", "NSToolbarItem", "NSView", "NSVisualEffectView", "NSWindow",
+    "NSWorkspace", "NSAppearance", "NSSavePanel", "NSPasteboard", "NSColorSpace",
+    "NSParagraphStyle", "NSPopUpButton", "NSBox", "NSSplitViewController",
+    "NSUserInterfaceItemIdentification", "NSStringDrawing", "NSAttributedString", "objc2-core-foundation",
+    "objc2-core-graphics", "block2",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std", "CGColor", "CGContext", "CGPath",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString", "CFCGTypes",
+] }
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

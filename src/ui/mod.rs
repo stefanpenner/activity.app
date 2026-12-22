@@ -1,0 +1,11 @@
+pub mod actions;
+pub mod bottom_panel;
+pub mod controller;
+#[cfg(feature = "ui-fuzzer")]
+pub mod fuzzer;
+pub mod graphs;
+pub mod inspector_window;
+pub mod monitors;
+pub mod prefs;
+pub mod process_table;
+pub mod table_policy;
