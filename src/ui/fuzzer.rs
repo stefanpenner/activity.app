@@ -183,6 +183,8 @@ fn make_synthetic_snapshot(
             pcore_cpu_pct: Some((rng.range(1000) as f64) / 10.0),
             ecore_cpu_pct: Some((rng.range(200) as f64) / 10.0),
             ipc: Some(2.4),
+            qos_tier: Some(["UI", "Initiated", "Default", "Utility", "Bg", "Legacy"][i % 6]),
+            runnable_wait_pct: Some((rng.range(50) as f64) / 10.0),
             cpu_time_ns: Some(rng.next() % 10_000_000_000_000),
             threads: Some((1 + rng.range(64)) as u32),
             open_files: Some((8 + rng.range(512)) as u32),
@@ -212,6 +214,7 @@ fn make_synthetic_snapshot(
             },
             energy_impact: Some((rng.range(500) as f64) / 10.0),
             energy_mw: Some((rng.range(3000) as f64) / 10.0),
+            pcore_energy_mw: Some((rng.range(2000) as f64) / 10.0),
             energy_score: Some((rng.range(200) as f64) / 10.0),
             app_nap: None,
             preventing_sleep: i % 9 == 0,
@@ -220,6 +223,7 @@ fn make_synthetic_snapshot(
             disk_bytes_written: Some(rng.next() % 10_000_000_000),
             disk_read_rate: Some((rng.range(50_000_000)) as f64),
             disk_write_rate: Some((rng.range(50_000_000)) as f64),
+            logical_writes: Some(rng.next() % 20_000_000_000),
             net_sent_bytes: Some(rng.next() % 1_000_000_000),
             net_rcvd_bytes: Some(rng.next() % 1_000_000_000),
             net_sent_packets: Some(rng.next() % 1_000_000),
@@ -341,6 +345,13 @@ fn make_synthetic_snapshot(
                 ane_watts: -1.0,
                 dram_watts: 0.0,
                 total_watts: f64::INFINITY,
+                ecore_mhz: Some(0),
+                pcore_mhz: None,
+                gpu_mhz: Some(99999),
+                soc_die_temp_c: Some(f32::NAN),
+                soc_peak_temp_c: Some(f32::INFINITY),
+                ssd_temp_c: Some(f32::NEG_INFINITY),
+                gpu_working_set_bytes: 0,
             })
         } else {
             Some(AppleSiliconStats {
@@ -349,6 +360,13 @@ fn make_synthetic_snapshot(
                 ane_watts: 0.2,
                 dram_watts: 0.6,
                 total_watts: 5.3,
+                ecore_mhz: Some(1896),
+                pcore_mhz: Some(3840),
+                gpu_mhz: Some(720),
+                soc_die_temp_c: Some(54.2),
+                soc_peak_temp_c: Some(59.8),
+                ssd_temp_c: Some(41.5),
+                gpu_working_set_bytes: 40 * 1024 * 1024 * 1024,
             })
         },
         processes: ProcessObservation::Fresh(Arc::new(ProcessSnapshot {
@@ -368,6 +386,7 @@ fn make_synthetic_snapshot(
             net_packets: hist_dual.clone(),
             net_data: hist_dual,
             gpu: hist_gpu,
+            soc_watts: vec![5.3; 16],
         },
     })
 }
@@ -986,9 +1005,13 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
         let _: () = msg_send![ctrl_obj, menuShowCpuUsage: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![ctrl_obj, menuShowCpuHistory: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![ctrl_obj, menuShowGpuHistory: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, menuShowAppleSiliconHud: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![ctrl_obj, menuToggleKeepCpuOnTop: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![ctrl_obj, menuToggleKeepCpuOnTop: std::ptr::null::<AnyObject>()];
     }
+    // Pump both normal and adversarial NaN/Inf telemetry into the open Apple Silicon HUD!
+    ctrl.fuzz_apply_snapshot(mtm, make_synthetic_snapshot(&mut rng, 40, 101, false));
+    ctrl.fuzz_apply_snapshot(mtm, make_synthetic_snapshot(&mut rng, 40, 102, true));
     for dm in 0..=4 {
         let mi = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1449,7 +1472,7 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
             23 => {
                 // Floating monitors + Dock icon modes
                 unsafe {
-                    match rng.range(5) {
+                    match rng.range(6) {
                         0 => {
                             let _: () = msg_send![
                                 ctrl_obj,
@@ -1469,6 +1492,12 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
                             ];
                         }
                         3 => {
+                            let _: () = msg_send![
+                                ctrl_obj,
+                                menuShowAppleSiliconHud: std::ptr::null::<AnyObject>()
+                            ];
+                        }
+                        4 => {
                             let _: () = msg_send![
                                 ctrl_obj,
                                 menuToggleKeepCpuOnTop: std::ptr::null::<AnyObject>()
@@ -1793,6 +1822,8 @@ pub fn render_synthetic_demo_screenshot(out_path: &str) {
             pcore_cpu_pct: Some(s.cpu * 0.72),
             ecore_cpu_pct: Some(s.cpu * 0.28),
             ipc: Some(2.85),
+            qos_tier: Some("Default"),
+            runnable_wait_pct: Some(0.1),
             cpu_time_ns: Some(s.cpu_secs * 1_000_000_000 + (idx as u64 * 130_000_000)),
             threads: Some(s.threads),
             idle_wakeups_per_sec: Some(s.wkups),
@@ -1815,6 +1846,7 @@ pub fn render_synthetic_demo_screenshot(out_path: &str) {
             energy_impact: Some(s.cpu * 1.15),
             energy_score: Some(s.cpu * 0.8),
             energy_mw: Some(s.cpu * 28.0),
+            pcore_energy_mw: Some(s.cpu * 20.0),
             app_nap: None,
             preventing_sleep: s.name == "Music",
             assertion_count: u32::from(s.name == "Music"),
@@ -1822,6 +1854,7 @@ pub fn render_synthetic_demo_screenshot(out_path: &str) {
             disk_bytes_read: Some(1024 * 1024 * (20 + idx as u64 * 11)),
             disk_write_rate: Some(0.0),
             disk_read_rate: Some(0.0),
+            logical_writes: Some(1024 * 1024 * (12 + idx as u64 * 8)),
             net_sent_bytes: Some(1024 * (50 + idx as u64 * 40)),
             net_rcvd_bytes: Some(1024 * (120 + idx as u64 * 90)),
             net_sent_packets: Some(100 + idx as u64 * 15),
@@ -1939,6 +1972,7 @@ pub fn render_synthetic_demo_screenshot(out_path: &str) {
             net_packets: vec![DualPoint { a: 214.0, b: 86.0 }; 60],
             net_data: vec![DualPoint { a: 185_000.0, b: 42_000.0 }; 60],
             gpu: vec![GpuPoint { device: 4.0, renderer: 3.0, tiler: 2.0 }; 60],
+            soc_watts: vec![8.4; 60],
         },
     });
 

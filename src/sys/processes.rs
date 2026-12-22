@@ -40,25 +40,66 @@ struct CachedMeta {
     kind: ProcessKind,
 }
 
+const QOS_TIER_LABELS: [&str; 6] = [
+    "Default",   // 0: ri_cpu_time_qos_default
+    "Bg",        // 1: ri_cpu_time_qos_background
+    "Utility",   // 2: ri_cpu_time_qos_utility
+    "Legacy",    // 3: ri_cpu_time_qos_legacy
+    "Initiated", // 4: ri_cpu_time_qos_user_initiated
+    "UI",        // 5: ri_cpu_time_qos_user_interactive
+];
+
+fn dominant_qos_tier(cur: &[u64; 6], prev: Option<&[u64; 6]>) -> Option<&'static str> {
+    if let Some(p) = prev {
+        let mut best_idx: Option<usize> = None;
+        let mut best_delta = 0u64;
+        for i in 0..6 {
+            let d = cur[i].saturating_sub(p[i]);
+            if d > best_delta {
+                best_delta = d;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(i) = best_idx {
+            return Some(QOS_TIER_LABELS[i]);
+        }
+    }
+    let mut best_idx: Option<usize> = None;
+    let mut best_val = 0u64;
+    for (i, &v) in cur.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = Some(i);
+        }
+    }
+    best_idx.map(|i| QOS_TIER_LABELS[i])
+}
+
 #[derive(Copy, Clone)]
 struct PrevSample {
     read_abstime_ns: u64,
     cpu_total_ns: u64,
     pcore_total_ns: u64,
+    qos_times: [u64; 6],
+    runnable_time_ns: u64,
     instructions: u64,
     cycles: u64,
     idle_wakeups: u64,
     disk_read: u64,
     disk_written: u64,
     energy_nj: u64,
+    penergy_nj: u64,
     last_cpu_pct: Option<f64>,
     last_pcore_cpu_pct: Option<f64>,
     last_ecore_cpu_pct: Option<f64>,
     last_ipc: Option<f64>,
+    last_qos_tier: Option<&'static str>,
+    last_runnable_wait_pct: Option<f64>,
     last_idle_wakeups_per_sec: Option<f64>,
     last_disk_read_rate: Option<f64>,
     last_disk_write_rate: Option<f64>,
     last_energy_mw: Option<f64>,
+    last_pcore_energy_mw: Option<f64>,
     last_energy_impact: Option<f64>,
 }
 
@@ -421,12 +462,15 @@ impl ProcessCollector {
 
             let (mut cpu_pct, mut pcore_cpu_pct, mut ecore_cpu_pct, mut ipc, mut cpu_time_ns) =
                 (None, None, None, None, None);
+            let (mut qos_tier, mut runnable_wait_pct) = (None, None);
             let mut idle_wakeups_per_sec = None;
             let (mut phys_footprint, mut resident_size, mut wired_size) = (None, None, None);
             let (mut peak_footprint, mut neural_footprint, mut pageins) = (None, None, None);
-            let (mut disk_bytes_written, mut disk_bytes_read) = (None, None);
+            let (mut disk_bytes_written, mut disk_bytes_read, mut logical_writes) =
+                (None, None, None);
             let (mut disk_write_rate, mut disk_read_rate) = (None, None);
-            let (mut energy_mw, mut energy_impact, mut energy_score) = (None, None, None);
+            let (mut energy_mw, mut pcore_energy_mw, mut energy_impact, mut energy_score) =
+                (None, None, None, None);
             let mut proc_was_active = false;
 
             if let Ok(ru) = rusage_res {
@@ -436,6 +480,7 @@ impl ProcessCollector {
                 let p_user_ns = self.timebase.ticks_to_ns_saturating(ru.ri_user_ptime);
                 let p_sys_ns = self.timebase.ticks_to_ns_saturating(ru.ri_system_ptime);
                 let total_pcore_ns = p_user_ns.saturating_add(p_sys_ns);
+                let runnable_ns = self.timebase.ticks_to_ns_saturating(ru.ri_runnable_time);
 
                 cpu_time_ns = Some(total_cpu_ns);
                 phys_footprint = Some(ru.ri_phys_footprint);
@@ -450,6 +495,7 @@ impl ProcessCollector {
                 pageins = Some(ru.ri_pageins);
                 disk_bytes_read = Some(ru.ri_diskio_bytesread);
                 disk_bytes_written = Some(ru.ri_diskio_byteswritten);
+                logical_writes = Some(ru.ri_logical_writes);
 
                 let mut update_baseline = true;
                 if let Some(prev) = self.prev_samples.get(&key).copied() {
@@ -466,10 +512,13 @@ impl ProcessCollector {
                         pcore_cpu_pct = prev.last_pcore_cpu_pct;
                         ecore_cpu_pct = prev.last_ecore_cpu_pct;
                         ipc = prev.last_ipc;
+                        qos_tier = prev.last_qos_tier;
+                        runnable_wait_pct = prev.last_runnable_wait_pct;
                         idle_wakeups_per_sec = prev.last_idle_wakeups_per_sec;
                         disk_read_rate = prev.last_disk_read_rate;
                         disk_write_rate = prev.last_disk_write_rate;
                         energy_mw = prev.last_energy_mw;
+                        pcore_energy_mw = prev.last_pcore_energy_mw;
                         energy_impact = prev.last_energy_impact;
                         if let Some(impact) = energy_impact {
                             total_energy_impact += impact;
@@ -483,6 +532,9 @@ impl ProcessCollector {
                             (Some(c), Some(p)) => Some((c - p).max(0.0)),
                             _ => None,
                         };
+                        qos_tier = dominant_qos_tier(&ru.ri_cpu_time_qos, Some(&prev.qos_times));
+                        runnable_wait_pct =
+                            safe_cpu_pct(prev.runnable_time_ns, runnable_ns, dt_ns, self.num_cpus);
                         if ru.ri_instructions >= prev.instructions && ru.ri_cycles > prev.cycles {
                             let di = ru.ri_instructions - prev.instructions;
                             let dc = ru.ri_cycles - prev.cycles;
@@ -507,6 +559,13 @@ impl ProcessCollector {
                                 energy_mw = Some(nj_per_sec * 1e-6);
                             }
                         }
+                        if ru.ri_penergy_nj > 0 && prev.penergy_nj > 0 {
+                            if let Some(nj_per_sec) =
+                                safe_delta_rate(prev.penergy_nj, ru.ri_penergy_nj, dt_ns)
+                            {
+                                pcore_energy_mw = Some(nj_per_sec * 1e-6);
+                            }
+                        }
 
                         // Propagate None when neither energy_mw nor valid cpu_pct exists!
                         if let Some(impact) =
@@ -524,10 +583,12 @@ impl ProcessCollector {
                             energy_score = self.energy_score_accum.get(&key).copied();
                         }
                     } else {
+                        qos_tier = dominant_qos_tier(&ru.ri_cpu_time_qos, None);
                         energy_score = self.energy_score_accum.get(&key).copied();
                     }
                 } else {
                     proc_was_active = true;
+                    qos_tier = dominant_qos_tier(&ru.ri_cpu_time_qos, None);
                     energy_score = self.energy_score_accum.get(&key).copied();
                 }
 
@@ -538,20 +599,26 @@ impl ProcessCollector {
                             read_abstime_ns: read_abs_ns,
                             cpu_total_ns: total_cpu_ns,
                             pcore_total_ns: total_pcore_ns,
+                            qos_times: ru.ri_cpu_time_qos,
+                            runnable_time_ns: runnable_ns,
                             instructions: ru.ri_instructions,
                             cycles: ru.ri_cycles,
                             idle_wakeups: ru.ri_pkg_idle_wkups,
                             disk_read: ru.ri_diskio_bytesread,
                             disk_written: ru.ri_diskio_byteswritten,
                             energy_nj: ru.ri_energy_nj,
+                            penergy_nj: ru.ri_penergy_nj,
                             last_cpu_pct: cpu_pct,
                             last_pcore_cpu_pct: pcore_cpu_pct,
                             last_ecore_cpu_pct: ecore_cpu_pct,
                             last_ipc: ipc,
+                            last_qos_tier: qos_tier,
+                            last_runnable_wait_pct: runnable_wait_pct,
                             last_idle_wakeups_per_sec: idle_wakeups_per_sec,
                             last_disk_read_rate: disk_read_rate,
                             last_disk_write_rate: disk_write_rate,
                             last_energy_mw: energy_mw,
+                            last_pcore_energy_mw: pcore_energy_mw,
                             last_energy_impact: energy_impact,
                         },
                     );
@@ -677,6 +744,8 @@ impl ProcessCollector {
                 pcore_cpu_pct,
                 ecore_cpu_pct,
                 ipc,
+                qos_tier,
+                runnable_wait_pct,
                 cpu_time_ns,
                 threads,
                 open_files,
@@ -699,6 +768,7 @@ impl ProcessCollector {
                 energy_impact,
                 energy_score,
                 energy_mw,
+                pcore_energy_mw,
                 app_nap: None, // 0x2000 was PROC_FLAG_PSUGID, not App Nap
                 preventing_sleep,
                 assertion_count,
@@ -706,6 +776,7 @@ impl ProcessCollector {
                 disk_bytes_read,
                 disk_write_rate,
                 disk_read_rate,
+                logical_writes,
                 net_sent_bytes,
                 net_rcvd_bytes,
                 net_sent_packets,

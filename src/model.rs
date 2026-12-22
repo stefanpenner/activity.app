@@ -114,6 +114,8 @@ impl TabKind {
                 ColumnId::PcoreCpuPct,
                 ColumnId::EcoreCpuPct,
                 ColumnId::Ipc,
+                ColumnId::QosTier,
+                ColumnId::RunnableWait,
                 ColumnId::Ppid,
                 ColumnId::OpenFiles,
                 ColumnId::ContextSwitches,
@@ -143,6 +145,7 @@ impl TabKind {
                 ColumnId::PreventingSleep,
                 ColumnId::User,
                 ColumnId::EnergyMw,
+                ColumnId::PcoreEnergyMw,
                 ColumnId::Pid,
                 ColumnId::IdleWakeUps,
                 ColumnId::GpuTime,
@@ -155,6 +158,7 @@ impl TabKind {
                 ColumnId::User,
                 ColumnId::DiskWriteRate,
                 ColumnId::DiskReadRate,
+                ColumnId::LogicalWrites,
             ],
             TabKind::Network => &[
                 ColumnId::ProcessName,
@@ -245,6 +249,8 @@ pub enum ColumnId {
     PcoreCpuPct,
     EcoreCpuPct,
     Ipc,
+    QosTier,
+    RunnableWait,
     Ppid,
     OpenFiles,
     ContextSwitches,
@@ -258,12 +264,14 @@ pub enum ColumnId {
     EnergyImpact,
     EnergyScore,
     EnergyMw,
+    PcoreEnergyMw,
     AppNap,
     PreventingSleep,
     BytesWritten,
     BytesRead,
     DiskWriteRate,
     DiskReadRate,
+    LogicalWrites,
     SentBytes,
     RcvdBytes,
     SentPackets,
@@ -288,6 +296,8 @@ impl ColumnId {
             ColumnId::PcoreCpuPct => "PCoreCPU",
             ColumnId::EcoreCpuPct => "ECoreCPU",
             ColumnId::Ipc => "IPC",
+            ColumnId::QosTier => "QoSTier",
+            ColumnId::RunnableWait => "SchedWait",
             ColumnId::Ppid => "PPID",
             ColumnId::OpenFiles => "OpenFiles",
             ColumnId::ContextSwitches => "CSW",
@@ -301,12 +311,14 @@ impl ColumnId {
             ColumnId::EnergyImpact => "PowerScore",
             ColumnId::EnergyScore => "EnergyScore",
             ColumnId::EnergyMw => "EnergyMw",
+            ColumnId::PcoreEnergyMw => "PCoreEnergyMw",
             ColumnId::AppNap => "AppSleep",
             ColumnId::PreventingSleep => "powerAssertion",
             ColumnId::BytesWritten => "bytesWritten",
             ColumnId::BytesRead => "bytesRead",
             ColumnId::DiskWriteRate => "writeRate",
             ColumnId::DiskReadRate => "readRate",
+            ColumnId::LogicalWrites => "logicalWrites",
             ColumnId::SentBytes => "txBytes",
             ColumnId::RcvdBytes => "rxBytes",
             ColumnId::SentPackets => "txPackets",
@@ -337,6 +349,8 @@ impl ColumnId {
             ColumnId::PcoreCpuPct,
             ColumnId::EcoreCpuPct,
             ColumnId::Ipc,
+            ColumnId::QosTier,
+            ColumnId::RunnableWait,
             ColumnId::Ppid,
             ColumnId::OpenFiles,
             ColumnId::ContextSwitches,
@@ -350,12 +364,14 @@ impl ColumnId {
             ColumnId::EnergyImpact,
             ColumnId::EnergyScore,
             ColumnId::EnergyMw,
+            ColumnId::PcoreEnergyMw,
             ColumnId::AppNap,
             ColumnId::PreventingSleep,
             ColumnId::BytesWritten,
             ColumnId::BytesRead,
             ColumnId::DiskWriteRate,
             ColumnId::DiskReadRate,
+            ColumnId::LogicalWrites,
             ColumnId::SentBytes,
             ColumnId::RcvdBytes,
             ColumnId::SentPackets,
@@ -381,6 +397,8 @@ impl ColumnId {
             ColumnId::PcoreCpuPct => "% P-Core",
             ColumnId::EcoreCpuPct => "% E-Core",
             ColumnId::Ipc => "IPC",
+            ColumnId::QosTier => "QoS Tier",
+            ColumnId::RunnableWait => "Sched Wait",
             ColumnId::Ppid => "PPID",
             ColumnId::OpenFiles => "Open Files",
             ColumnId::ContextSwitches => "Context Switches",
@@ -394,12 +412,14 @@ impl ColumnId {
             ColumnId::EnergyImpact => "Energy Impact",
             ColumnId::EnergyScore => "Energy Score",
             ColumnId::EnergyMw => "Power (mW)",
+            ColumnId::PcoreEnergyMw => "P-Core (mW)",
             ColumnId::AppNap => "App Nap",
             ColumnId::PreventingSleep => "Preventing Sleep",
             ColumnId::BytesWritten => "Bytes Written",
             ColumnId::BytesRead => "Bytes Read",
             ColumnId::DiskWriteRate => "Write/sec",
             ColumnId::DiskReadRate => "Read/sec",
+            ColumnId::LogicalWrites => "SSD Writes",
             ColumnId::SentBytes => "Sent Bytes",
             ColumnId::RcvdBytes => "Rcvd Bytes",
             ColumnId::SentPackets => "Sent Packets",
@@ -452,6 +472,8 @@ impl ColumnId {
             ColumnId::PcoreCpuPct => "Percentage of Performance-core CPU used",
             ColumnId::EcoreCpuPct => "Percentage of Efficiency-core CPU used",
             ColumnId::Ipc => "Hardware instructions retired per CPU cycle (Apple Silicon PMU)",
+            ColumnId::QosTier => "Dominant Apple Silicon QoS scheduling class (UI/Initiated/Default/Utility/Bg)",
+            ColumnId::RunnableWait => "Percentage of time runnable waiting for a CPU core (scheduler contention)",
             ColumnId::Ppid => "Parent Process ID",
             ColumnId::OpenFiles => "Process file descriptor table size (pbi_nfiles)",
             ColumnId::ContextSwitches => "Total context switches",
@@ -465,12 +487,14 @@ impl ColumnId {
             ColumnId::EnergyImpact => "Current Energy Impact. Lower is better.",
             ColumnId::EnergyScore => "Decaying activity energy estimate (12-hour time constant)",
             ColumnId::EnergyMw => "Measured hardware power draw (mW)",
+            ColumnId::PcoreEnergyMw => "Measured Performance-core power draw (mW)",
             ColumnId::AppNap => "App Nap status (unavailable via public APIs)",
             ColumnId::PreventingSleep => "Whether this process is preventing system or display sleep",
             ColumnId::BytesWritten => "Total bytes written to disk",
             ColumnId::BytesRead => "Total bytes read from disk",
             ColumnId::DiskWriteRate => "Current disk write speed",
             ColumnId::DiskReadRate => "Current disk read speed",
+            ColumnId::LogicalWrites => "Total logical disk bytes written (NVMe SSD wear tracking)",
             ColumnId::SentBytes => "Total network bytes sent",
             ColumnId::RcvdBytes => "Total network bytes received",
             ColumnId::SentPackets => "Total network packets sent",
@@ -486,6 +510,7 @@ impl ColumnId {
             ColumnId::ProcessName
                 | ColumnId::User
                 | ColumnId::Kind
+                | ColumnId::QosTier
                 | ColumnId::AppNap
                 | ColumnId::PreventingSleep
         )
@@ -531,6 +556,8 @@ pub struct ProcessRow {
     pub pcore_cpu_pct: Option<f64>,
     pub ecore_cpu_pct: Option<f64>,
     pub ipc: Option<f64>,
+    pub qos_tier: Option<&'static str>,
+    pub runnable_wait_pct: Option<f64>,
     pub cpu_time_ns: Option<u64>,
     pub threads: Option<u32>,
     pub open_files: Option<u32>,
@@ -559,6 +586,7 @@ pub struct ProcessRow {
     pub energy_impact: Option<f64>,
     pub energy_score: Option<f64>,
     pub energy_mw: Option<f64>,
+    pub pcore_energy_mw: Option<f64>,
     pub app_nap: Option<bool>,
     pub preventing_sleep: bool,
     pub assertion_count: u32,
@@ -568,6 +596,7 @@ pub struct ProcessRow {
     pub disk_bytes_read: Option<u64>,
     pub disk_write_rate: Option<f64>,
     pub disk_read_rate: Option<f64>,
+    pub logical_writes: Option<u64>,
 
     // Network (from isolated optional adapter)
     pub net_sent_bytes: Option<u64>,
@@ -606,6 +635,16 @@ impl ProcessRow {
             ColumnId::PcoreCpuPct => q1(self.pcore_cpu_pct),
             ColumnId::EcoreCpuPct => q1(self.ecore_cpu_pct),
             ColumnId::Ipc => self.ipc.map(|v| (v * 100.0).round() / 100.0).unwrap_or(-1.0),
+            ColumnId::QosTier => match self.qos_tier {
+                Some("UI") => 6.0,
+                Some("Initiated") => 5.0,
+                Some("Default") => 4.0,
+                Some("Utility") => 3.0,
+                Some("Bg") => 2.0,
+                Some("Legacy") => 1.0,
+                _ => 0.0,
+            },
+            ColumnId::RunnableWait => q1(self.runnable_wait_pct),
             ColumnId::OpenFiles => self.open_files.map(|v| v as f64).unwrap_or(-1.0),
             ColumnId::ContextSwitches => self.context_switches.map(|v| v as f64).unwrap_or(-1.0),
             ColumnId::Faults => self.faults.map(|v| v as f64).unwrap_or(-1.0),
@@ -618,6 +657,7 @@ impl ProcessRow {
             ColumnId::EnergyImpact => q1(self.energy_impact),
             ColumnId::EnergyScore => q1(self.energy_score),
             ColumnId::EnergyMw => self.energy_mw.map(|v| v.round()).unwrap_or(-1.0),
+            ColumnId::PcoreEnergyMw => self.pcore_energy_mw.map(|v| v.round()).unwrap_or(-1.0),
             ColumnId::AppNap => match self.app_nap {
                 Some(true) => 2.0,
                 Some(false) => 1.0,
@@ -634,6 +674,7 @@ impl ProcessRow {
             ColumnId::BytesRead => self.disk_bytes_read.map(|v| v as f64).unwrap_or(-1.0),
             ColumnId::DiskWriteRate => self.disk_write_rate.unwrap_or(-1.0),
             ColumnId::DiskReadRate => self.disk_read_rate.unwrap_or(-1.0),
+            ColumnId::LogicalWrites => self.logical_writes.map(|v| v as f64).unwrap_or(-1.0),
             ColumnId::SentBytes => self.net_sent_bytes.map(|v| v as f64).unwrap_or(-1.0),
             ColumnId::RcvdBytes => self.net_rcvd_bytes.map(|v| v as f64).unwrap_or(-1.0),
             ColumnId::SentPackets => self.net_sent_packets.map(|v| v as f64).unwrap_or(-1.0),
@@ -679,6 +720,11 @@ impl ProcessRow {
             ColumnId::Ipc => self
                 .ipc
                 .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| NO_VALUE.into()),
+            ColumnId::QosTier => self.qos_tier.unwrap_or(NO_VALUE).to_string(),
+            ColumnId::RunnableWait => self
+                .runnable_wait_pct
+                .map(format_pct)
                 .unwrap_or_else(|| NO_VALUE.into()),
             ColumnId::Ppid => self.ppid.to_string(),
             ColumnId::OpenFiles => self
@@ -729,6 +775,10 @@ impl ProcessRow {
                 .energy_mw
                 .map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| NO_VALUE.into()),
+            ColumnId::PcoreEnergyMw => self
+                .pcore_energy_mw
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| NO_VALUE.into()),
             ColumnId::AppNap => match self.app_nap {
                 Some(true) => "Yes".into(),
                 Some(false) => "No".into(),
@@ -756,6 +806,10 @@ impl ProcessRow {
             ColumnId::DiskReadRate => self
                 .disk_read_rate
                 .map(format_rate_si)
+                .unwrap_or_else(|| NO_VALUE.into()),
+            ColumnId::LogicalWrites => self
+                .logical_writes
+                .map(format_bytes_si)
                 .unwrap_or_else(|| NO_VALUE.into()),
             ColumnId::SentBytes => self
                 .net_sent_bytes
@@ -933,6 +987,7 @@ pub struct HistorySnapshot {
     pub net_packets: Vec<DualPoint>,
     pub net_data: Vec<DualPoint>,
     pub gpu: Vec<GpuPoint>,
+    pub soc_watts: Vec<f32>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -942,6 +997,13 @@ pub struct AppleSiliconStats {
     pub ane_watts: f64,
     pub dram_watts: f64,
     pub total_watts: f64,
+    pub ecore_mhz: Option<u32>,
+    pub pcore_mhz: Option<u32>,
+    pub gpu_mhz: Option<u32>,
+    pub soc_die_temp_c: Option<f32>,
+    pub soc_peak_temp_c: Option<f32>,
+    pub ssd_temp_c: Option<f32>,
+    pub gpu_working_set_bytes: u64,
 }
 
 #[derive(Clone, Debug)]

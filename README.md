@@ -19,11 +19,11 @@
 **Activity.app** is a drop-in native Rust + AppKit replacement for macOS Activity Monitor built directly on Mach / BSD kernel APIs (`sysctl(KERN_PROC_ALL)`, `proc_pid_rusage`, `host_processor_info`, `IOKit`) with zero Electron, zero web views, and zero privileged helper daemons:
 
 - **Instant startup (~14.6× faster real `% CPU`)** — pre-warms Mach/BSD telemetry on line 1 of `main()` at `QOS_CLASS_USER_INTERACTIVE` and flushes CoreAnimation on Frame 1, showing a populated, sorted `% CPU` table in **~0.39 s** while Apple's Activity Monitor leaves `% CPU` blank and unsorted for **5.75 seconds** waiting on `sysmond`.
-- **Apple Silicon & modern macOS native** — pins steady-state sampling to **E-cores** (`QOS_CLASS_UTILITY`, dropping to `BACKGROUND` in Low Power Mode) with kernel-coalesced GCD timer wakeups, unprivileged **`IOReport`** SoC power telemetry (CPU / GPU / ANE / DRAM watts), per-process **`% P-Core` / `% E-Core` / `IPC`** PMU columns, `NSProcessInfo` thermal/Low Power state awareness, 8-bit `RGBA8` non-HDR layers, **zero-subprocess** in-process `NetworkStatistics.framework` networking (with controlling-PTY `nettop` fallback hardened against `SIGKILL` orphans), and an optional **Menu Bar Meter** (`View → Menu Bar Meter`).
+- **Apple Silicon & modern macOS native** — pins steady-state sampling to **E-cores** (`QOS_CLASS_UTILITY`, dropping to `BACKGROUND` in Low Power Mode) with kernel-coalesced GCD timer wakeups, unprivileged **`IOReport`** SoC power & live **P-Cluster / E-Cluster / GPU MHz** DVFS clock telemetry, **zero-root 52-sensor `IOHIDEventSystemClient`** SoC Die (avg/peak) & SSD NAND °C thermals, **Metal Unified GPU Working Set** tracking, floating **`Cmd+5` Apple Silicon HUD**, zero-extra-syscall `RUSAGE_INFO_V6` columns (`% P-Core`, `% E-Core`, `IPC`, `QoS Tier`, `Sched Wait`, `P-Core (mW)`, `SSD Writes`), `NSProcessInfo` thermal/Low Power state awareness, 8-bit `RGBA8` non-HDR layers, **zero-subprocess** in-process `NetworkStatistics.framework` networking (with controlling-PTY `nettop` fallback hardened against `SIGKILL` orphans), and an optional **Menu Bar Meter** with a live **2× Retina CoreGraphics CPU sparkline** (`View → Menu Bar Meter`).
 - **ProMotion 120 Hz smoothness** — defers table updates during live trackpad momentum scrolling so 120 Hz flick-scrolling never drops a frame, plus optional **Smooth 120Hz Graphs** (`View → Smooth 120Hz Graphs`) driven by macOS 14+ `NSView.displayLink` (`CADisplayLink`, 15–120 Hz adaptive, paused at **0 Hz** when occluded).
 - **Pixel-identical native UI & zero-flicker updates** — macOS `NSTableViewStyle::Inset` rows, unified seamless titlebar & Liquid Glass toolbar, single-canvas Retina CoreGraphics summary cards across all 5 tabs, and lockstep-synchronized $O(M \log M)$ LIS incremental diffs batched with `EffectNone` + zero-heap-alloc cell hashing.
-- **Full Activity Monitor feature set** — hierarchical process view, 11 filter modes, live process search, customizable per-tab columns, Process Inspector (Memory / Statistics / Open Files & Ports), Process Sampling, Spindump / Diagnostics, Quit & Send Signal, floating CPU Usage (P/E cluster color-coded) / CPU History / GPU History windows, and live Dock icon meters.
-- **Hardened ≤ 1,000 LOC TCB** — isolated `src/tcb/` core (985 LOC) with SDK-verified `#[repr(C)]` kernel ABI tests, Mach incarnation verification (`(pid, start_abstime, exe_uuid)`) before every quit/signal action, and automated headless AppKit interaction fuzzing.
+- **Full Activity Monitor feature set** — hierarchical process view, 11 filter modes, live process search, customizable per-tab columns, Process Inspector (Memory / Statistics / Open Files & Ports), Process Sampling, Spindump / Diagnostics, Quit & Send Signal, floating CPU Usage (P/E cluster color-coded) / CPU History / GPU History / Apple Silicon HUD windows, and live Dock icon meters.
+- **Hardened ≤ 1,000 LOC TCB** — isolated `src/tcb/` core (989 LOC) with SDK-verified `#[repr(C)]` kernel ABI tests, Mach incarnation verification (`(pid, start_abstime, exe_uuid)`) before every quit/signal action, and automated headless AppKit interaction fuzzing.
 
 ## Performance & Memory
 
@@ -43,12 +43,12 @@ Measured head-to-head on **Apple M4 Pro (macOS 27.3.1, ~960 live processes)** us
 
 | Metric | **Activity.app** | **Apple Activity Monitor** | Comparison |
 |---|---:|---:|---|
-| **Stripped binary size** | **643 KB** (`arm64`) | 1,350 KB (`universal`) | **2.1× smaller** |
-| **`.app` bundle size** | **812 KB** | 1.5 MB | **1.85× smaller** |
-| **Steady-state CPU (5s active)** | **1.02%** *(0.83%–1.02%)* | 1.63%\* | **1.6–2.0× lower CPU** |
-| **Steady-state Power (5s active)** | **32.1–38.7 mW** | 34.1 mW\* | Matched (all in-process) |
-| **Physical Footprint (5s active)** | **103.2 MB** (`32 MB` Malloc) | 105.0 MB (`39 MB` Malloc)\* | **−1.8 MB (−18% Malloc)** |
-| **CoreAnimation Memory (5s active)** | **1.74 MB** (`46` regions) | 2.75 MB (`64` regions) | **37% lower CA memory** |
+| **Stripped binary size** | **677 KB** (`arm64`) | 1,350 KB (`universal`) | **2.0× smaller** |
+| **`.app` bundle size** | **848 KB** | 1.5 MB | **1.8× smaller** |
+| **Steady-state CPU (5s active)** | **1.02–1.36%** | 1.57–1.63%\* | **1.2–1.6× lower CPU** |
+| **Steady-state Power (5s active)** | **32.1–46.8 mW** | 26.6–34.1 mW\* | Matched (all in-process) |
+| **Physical Footprint (5s active)** | **89.1 MB** (`34 MB` Malloc) | 91.1 MB (`39 MB` Malloc)\* | **−2.0 MB (−13% Malloc)** |
+| **CoreAnimation Memory (5s active)** | **1.44 MB** (`40` regions) | 2.45 MB (`64` regions) | **41% lower CA memory** |
 | **Hidden / occluded (1s interval)** | **0.02% CPU · 0.5 mW** (`101.1 MB`) | *(polled via `sysmond`)* | **~0% idle sleep** |
 | **Wakeups / sec (steady-state)** | **0.0 /s** | 0.0 /s | Matched |
 | **Steady-state CPU (1s active)** | **3.60%** (`47` CA reg)\*\* | — *(5s default)* | 1 Hz live table & graphs |
@@ -104,6 +104,7 @@ activity-rs --always-sample   # Keep sampling when hidden/occluded (for benchmar
 | `Cmd+2` | Show floating CPU Usage window |
 | `Cmd+3` | Show floating CPU History window |
 | `Cmd+4` | Show floating GPU History window |
+| `Cmd+5` | Show floating Apple Silicon HUD (Watts, P/E/GPU MHz, Die & SSD °C, Metal VRAM) |
 
 ## Verification
 

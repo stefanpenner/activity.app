@@ -429,11 +429,16 @@ define_class!(
         }
 
         #[unsafe(method(toolbarActions:))]
-        fn action_toolbar_actions(&self, sender: &NSButton) {
-            let menu = self.ivars().state.borrow().actions_menu.clone();
-            if let Some(m) = menu {
-                let pt = CGPoint::new(0.0, sender.bounds().size.height + 4.0);
-                m.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(sender));
+        fn action_toolbar_actions(&self, sender: Option<&NSButton>) {
+            let (menu, headless) = {
+                let st = self.ivars().state.borrow();
+                (st.actions_menu.clone(), st.headless_fuzz)
+            };
+            if let (Some(m), Some(btn)) = (menu, sender) {
+                if !headless {
+                    let pt = CGPoint::new(0.0, btn.bounds().size.height + 4.0);
+                    m.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(btn));
+                }
             }
         }
 
@@ -928,6 +933,33 @@ define_class!(
                 }
             }
             self.sync_idle_and_mask();
+        }
+
+        #[unsafe(method(menuShowAppleSiliconHud:))]
+        fn action_show_apple_silicon_hud(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let (snap, dm, headless) = {
+                let st = self.ivars().state.borrow();
+                (st.latest_snap.clone(), st.dock_mode, st.headless_fuzz)
+            };
+            let panel = self.with_monitors(|mon| {
+                let p = mon.show_apple_silicon_hud(mtm);
+                if let Some(ref s) = snap {
+                    mon.update(mtm, s, dm);
+                }
+                p
+            });
+            if let Some(panel) = panel {
+                if !headless {
+                    panel.makeKeyAndOrderFront(None);
+                } else {
+                    panel.orderBack(None);
+                }
+            }
+            self.sync_idle_and_mask();
+            if let Some(ref sampler) = self.ivars().state.borrow().sampler {
+                sampler.refresh_now();
+            }
         }
 
         #[unsafe(method(menuToggleKeepCpuOnTop:))]
@@ -1704,6 +1736,7 @@ impl AppController {
         mk_item(&win_menu, "CPU Usage", sel!(menuShowCpuUsage:), "2", None, 0, Some(owner));
         mk_item(&win_menu, "CPU History", sel!(menuShowCpuHistory:), "3", None, 0, Some(owner));
         mk_item(&win_menu, "GPU History", sel!(menuShowGpuHistory:), "4", None, 0, Some(owner));
+        mk_item(&win_menu, "Apple Silicon HUD", sel!(menuShowAppleSiliconHud:), "5", None, 0, Some(owner));
         win_menu.addItem(&NSMenuItem::separatorItem(mtm));
         mk_item(
             &win_menu,
@@ -1788,6 +1821,7 @@ impl AppController {
         mk(&mon_sub, "Show CPU Usage", sel!(menuShowCpuUsage:), 0, false);
         mk(&mon_sub, "Show CPU History", sel!(menuShowCpuHistory:), 0, false);
         mk(&mon_sub, "Show GPU History", sel!(menuShowGpuHistory:), 0, false);
+        mk(&mon_sub, "Show Apple Silicon HUD", sel!(menuShowAppleSiliconHud:), 0, false);
         mon_item.setSubmenu(Some(&mon_sub));
         menu.addItem(&mon_item);
 
@@ -1936,9 +1970,15 @@ impl AppController {
             .collect();
         let has_inspector = insp_panels.iter().any(|p| p.isVisible());
 
-        let (has_monitor, gpu_hist_open) = self
-            .with_monitors(|mon| (mon.has_visible_monitor(), mon.is_gpu_history_visible()))
-            .unwrap_or((false, false));
+        let (has_monitor, gpu_hist_open, hud_open) = self
+            .with_monitors(|mon| {
+                (
+                    mon.has_visible_monitor(),
+                    mon.is_gpu_history_visible(),
+                    mon.is_apple_silicon_hud_visible(),
+                )
+            })
+            .unwrap_or((false, false, false));
 
         let menubar_on = self.ivars().menubar.borrow().is_enabled();
         let (dock_mode, should_sleep, table) = {
@@ -1960,6 +2000,7 @@ impl AppController {
             t.compute_sample_mask(
                 has_inspector,
                 gpu_hist_open,
+                hud_open,
                 dock_mode == DockIconMode::DiskActivity,
                 dock_mode == DockIconMode::NetworkUsage,
                 menubar_on,
@@ -2379,7 +2420,10 @@ impl AppController {
             insp.borrow().panel.orderOut(None);
         }
         self.ivars().inspectors.borrow_mut().clear();
-        self.with_monitors(|mon| mon.set_keep_on_top(false));
+        self.with_monitors(|mon| {
+            mon.set_keep_on_top(false);
+            mon.close_all();
+        });
         self.sync_idle_and_mask();
     }
 

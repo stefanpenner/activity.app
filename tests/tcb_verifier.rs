@@ -444,6 +444,8 @@ fn mk_row(pid: i32, ppid: i32, start: u64, cpu: f64, name: &str) -> ProcessRow {
         pcore_cpu_pct: None,
         ecore_cpu_pct: None,
         ipc: None,
+        qos_tier: None,
+        runnable_wait_pct: None,
         cpu_time_ns: Some(1_000_000),
         threads: Some(2),
         open_files: Some(16),
@@ -466,6 +468,7 @@ fn mk_row(pid: i32, ppid: i32, start: u64, cpu: f64, name: &str) -> ProcessRow {
         energy_impact: Some(cpu),
         energy_score: Some(cpu),
         energy_mw: None,
+        pcore_energy_mw: None,
         app_nap: None,
         preventing_sleep: false,
         assertion_count: 0,
@@ -473,6 +476,7 @@ fn mk_row(pid: i32, ppid: i32, start: u64, cpu: f64, name: &str) -> ProcessRow {
         disk_bytes_read: Some(0),
         disk_write_rate: None,
         disk_read_rate: None,
+        logical_writes: Some(0),
         net_sent_bytes: Some(0),
         net_rcvd_bytes: Some(0),
         net_sent_packets: Some(0),
@@ -1033,6 +1037,40 @@ fn apple_silicon_ioreport_unprivileged_telemetry() {
         assert!(stats.total_watts.is_finite() && stats.total_watts >= 0.0);
         assert!(stats.cpu_watts.is_finite() && stats.gpu_watts.is_finite());
         assert!(stats.ane_watts.is_finite() && stats.dram_watts.is_finite());
+        assert!(
+            stats.gpu_working_set_bytes > 0,
+            "Metal unified GPU working set should be non-zero on Apple Silicon"
+        );
+        if let Some(t) = stats.soc_die_temp_c {
+            assert!(
+                (10.0..=120.0).contains(&t),
+                "implausible SoC Die temp: {t}°C"
+            );
+        }
+        if let Some(p) = stats.pcore_mhz {
+            assert!((200..=6000).contains(&p), "implausible P-core MHz: {p}");
+        }
+        if let Some(e) = stats.ecore_mhz {
+            assert!((200..=5000).contains(&e), "implausible E-core MHz: {e}");
+        }
+        if let Some(g) = stats.gpu_mhz {
+            assert!((100..=3000).contains(&g), "implausible GPU MHz: {g}");
+        }
+        eprintln!(
+            "[ioreport] total={:.2}W (CPU={:.2}W GPU={:.2}W ANE={:.2}W DRAM={:.2}W) P={:?}MHz E={:?}MHz GPU={:?}MHz Die={:?}°C(Pk={:?}°C) SSD={:?}°C VRAM_ceil={:.1}GB",
+            stats.total_watts,
+            stats.cpu_watts,
+            stats.gpu_watts,
+            stats.ane_watts,
+            stats.dram_watts,
+            stats.pcore_mhz,
+            stats.ecore_mhz,
+            stats.gpu_mhz,
+            stats.soc_die_temp_c,
+            stats.soc_peak_temp_c,
+            stats.ssd_temp_c,
+            stats.gpu_working_set_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
     }
 }
 

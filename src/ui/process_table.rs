@@ -570,13 +570,18 @@ impl TableState {
                 };
             }
             // Zero-heap-alloc stack formatting for high-churn numeric columns!
-            ColumnId::CpuPct | ColumnId::GpuPct | ColumnId::PcoreCpuPct | ColumnId::EcoreCpuPct => {
+            ColumnId::CpuPct
+            | ColumnId::GpuPct
+            | ColumnId::PcoreCpuPct
+            | ColumnId::EcoreCpuPct
+            | ColumnId::RunnableWait => {
                 if !self.show_deltas {
                     let val = self.row_ref(key).and_then(|r| match col {
                         ColumnId::CpuPct => r.cpu_pct,
                         ColumnId::GpuPct => r.gpu_pct,
                         ColumnId::PcoreCpuPct => r.pcore_cpu_pct,
                         ColumnId::EcoreCpuPct => r.ecore_cpu_pct,
+                        ColumnId::RunnableWait => r.runnable_wait_pct,
                         _ => None,
                     });
                     return match val {
@@ -1160,6 +1165,7 @@ impl ProcessTable {
         &self,
         has_inspector: bool,
         gpu_history_open: bool,
+        apple_silicon_hud_open: bool,
         dock_needs_disk: bool,
         dock_needs_net: bool,
         menubar_needs_soc: bool,
@@ -1173,11 +1179,11 @@ impl ProcessTable {
             || filter == FilterMode::GpuProcesses
             || cols.contains(&ColumnId::GpuPct)
             || cols.contains(&ColumnId::GpuTime);
-        let need_sys_gpu = gpu_history_open;
+        let need_sys_gpu = gpu_history_open || apple_silicon_hud_open;
         let need_assertions = has_inspector
             || tab == TabKind::Energy
             || cols.contains(&ColumnId::PreventingSleep);
-        let need_power = tab == TabKind::Energy || menubar_needs_soc;
+        let need_power = tab == TabKind::Energy || menubar_needs_soc || apple_silicon_hud_open;
         let need_taskall = has_inspector
             || tab == TabKind::Cpu
             || tab == TabKind::Memory
@@ -2062,12 +2068,17 @@ pub fn hash_visible_row_exact(st: &TableState, key: ProcKey, cols: &[ColumnId]) 
                     row.app_nap.hash(&mut h);
                     continue;
                 }
-                ColumnId::CpuPct | ColumnId::GpuPct | ColumnId::PcoreCpuPct | ColumnId::EcoreCpuPct => {
+                ColumnId::CpuPct
+                | ColumnId::GpuPct
+                | ColumnId::PcoreCpuPct
+                | ColumnId::EcoreCpuPct
+                | ColumnId::RunnableWait => {
                     let v = match col {
                         ColumnId::CpuPct => row.cpu_pct,
                         ColumnId::GpuPct => row.gpu_pct,
                         ColumnId::PcoreCpuPct => row.pcore_cpu_pct,
                         ColumnId::EcoreCpuPct => row.ecore_cpu_pct,
+                        ColumnId::RunnableWait => row.runnable_wait_pct,
                         _ => None,
                     };
                     // Matches 1-decimal `format_pct` display resolution exactly.
@@ -2076,6 +2087,22 @@ pub fn hash_visible_row_exact(st: &TableState, key: ProcKey, cols: &[ColumnId]) 
                         _ => -1,
                     };
                     q.hash(&mut h);
+                    continue;
+                }
+                ColumnId::QosTier => {
+                    row.qos_tier.hash(&mut h);
+                    continue;
+                }
+                ColumnId::PcoreEnergyMw => {
+                    let q: i64 = match row.pcore_energy_mw {
+                        Some(f) if f.is_finite() => f.round() as i64,
+                        _ => -1,
+                    };
+                    q.hash(&mut h);
+                    continue;
+                }
+                ColumnId::LogicalWrites => {
+                    row.logical_writes.hash(&mut h);
                     continue;
                 }
                 ColumnId::Ipc => {

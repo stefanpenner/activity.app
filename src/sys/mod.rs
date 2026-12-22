@@ -134,6 +134,7 @@ pub struct TelemetryCollector {
     hist_net_packets: BoundedHistory<DualPoint>,
     hist_net_data: BoundedHistory<DualPoint>,
     hist_gpu: BoundedHistory<GpuPoint>,
+    hist_soc_watts: BoundedHistory<f32>,
 }
 
 impl TelemetryCollector {
@@ -185,6 +186,7 @@ impl TelemetryCollector {
             hist_net_packets: BoundedHistory::new(cap),
             hist_net_data: BoundedHistory::new(cap),
             hist_gpu: BoundedHistory::new(cap),
+            hist_soc_watts: BoundedHistory::new(cap),
         }
     }
 
@@ -380,6 +382,11 @@ impl TelemetryCollector {
                 tiler: gpu_stats.tiler_util_pct as f32,
             });
         }
+        if let Some(soc) = soc_stats {
+            if soc.total_watts.is_finite() && soc.total_watts >= 0.0 {
+                self.hist_soc_watts.push(soc.total_watts as f32);
+            }
+        }
 
         let history = HistorySnapshot {
             cpu_total: self.hist_cpu_total.to_vec(),
@@ -392,6 +399,7 @@ impl TelemetryCollector {
             net_packets: self.hist_net_packets.to_vec(),
             net_data: self.hist_net_data.to_vec(),
             gpu: self.hist_gpu.to_vec(),
+            soc_watts: self.hist_soc_watts.to_vec(),
         };
 
         let total_us = t0.elapsed().as_micros() as u64;
