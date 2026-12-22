@@ -1747,7 +1747,7 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
     // inspector grids at every size.
     // -----------------------------------------------------------------------
     wd.tick("phase4: multi-window layout & resize invariant suite");
-    verify_all_window_layouts(mtm);
+    verify_all_window_layouts(mtm, &wd);
 
     drop(wd);
     println!(
@@ -1797,9 +1797,10 @@ fn assert_container_layout_clean(container: &objc2_app_kit::NSView, ctx: &str) {
     }
 }
 
-fn verify_all_window_layouts(mtm: MainThreadMarker) {
+fn verify_all_window_layouts(mtm: MainThreadMarker, wd: &Watchdog) {
     use objc2_app_kit::{NSView, NSWindow};
 
+    wd.tick("phase4: main window layout");
     let ctrl = AppController::new_for_fuzz(mtm, false);
     let mut rng = XorShift64(0x1A70_0777);
     let snap = make_synthetic_snapshot(&mut rng, 40, 12, false);
@@ -1822,6 +1823,7 @@ fn verify_all_window_layouts(mtm: MainThreadMarker) {
     }
 
     // 2. Process Inspector with realistic long 190-char path across ALL sizes & ALL 3 tabs
+    wd.tick("phase4: inspector window layout");
     let mut long_row = snap.process_rows()[0].clone();
     long_row.name = Arc::from("Cyberpunk 2077");
     long_row.exe_path = Some(Arc::from(
@@ -1883,6 +1885,7 @@ fn verify_all_window_layouts(mtm: MainThreadMarker) {
     }
 
     // 3. Auxiliary Monitors (CPU Usage, CPU History, GPU History, Apple Silicon HUD)
+    wd.tick("phase4: auxiliary monitors layout");
     let topo = snap.topology.clone();
     let monitors = ctrl.fuzz_show_all_monitors(mtm, &topo);
     for (name, panel) in &monitors {
@@ -1946,6 +1949,7 @@ fn verify_all_window_layouts(mtm: MainThreadMarker) {
     }
 
     // 4. Sample Viewer + Power Assertions Viewer + Live Logs Tail Viewer Windows
+    wd.tick("phase4: diagnostic viewers layout");
     let sample_win = crate::ui::actions::open_sample_viewer(mtm, long_row.key, "Cyberpunk 2077");
     sample_win.panel.orderOut(None);
     let power_win = crate::ui::actions::open_power_assertions_viewer(mtm);

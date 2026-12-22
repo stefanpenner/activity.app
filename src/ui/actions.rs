@@ -917,7 +917,8 @@ impl SampleViewerRootView {
         if let Some(ref rb) = *self.ivars().refresh_btn.borrow() {
             rb.setFrame(CGRect::new(CGPoint::new(12.0, 8.0), CGSize::new(left_btn_w, 28.0)));
         }
-        let copy_x = (w - 196.0).max(260.0);
+        let min_copy_x = if has_clear { 260.0 } else { 112.0 };
+        let copy_x = (w - 196.0).max(min_copy_x);
         if let Some(ref cl) = *self.ivars().clear_btn.borrow() {
             cl.setFrame(CGRect::new(CGPoint::new(118.0, 8.0), CGSize::new(60.0, 28.0)));
         }
