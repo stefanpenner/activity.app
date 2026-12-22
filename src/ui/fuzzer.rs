@@ -345,13 +345,28 @@ fn make_synthetic_snapshot(
                 ane_watts: -1.0,
                 dram_watts: 0.0,
                 total_watts: f64::INFINITY,
+                system_watts: Some(f32::NAN),
                 ecore_mhz: Some(0),
+                ecore_max_mhz: Some(0),
                 pcore_mhz: None,
+                pcore_max_mhz: None,
                 gpu_mhz: Some(99999),
+                gpu_max_mhz: Some(1578),
                 soc_die_temp_c: Some(f32::NAN),
                 soc_peak_temp_c: Some(f32::INFINITY),
                 ssd_temp_c: Some(f32::NEG_INFINITY),
+                battery_temp_c: Some(f32::NAN),
                 gpu_working_set_bytes: 0,
+                mem_bw_total_gbps: Some(f32::INFINITY),
+                mem_bw_cpu_gbps: Some(f32::NAN),
+                mem_bw_gpu_gbps: Some(-5.0),
+                mem_bw_ane_gbps: Some(f32::NAN),
+                mem_bw_media_gbps: Some(f32::INFINITY),
+                display_hz: Some(f32::NAN),
+                display_nits: Some(f32::INFINITY),
+                fan_rpm: [Some(0), None],
+                fan_max_rpm: [Some(0), None],
+                gpu_throttle_events: 12,
             })
         } else {
             Some(AppleSiliconStats {
@@ -360,21 +375,37 @@ fn make_synthetic_snapshot(
                 ane_watts: 0.2,
                 dram_watts: 0.6,
                 total_watts: 5.3,
+                system_watts: Some(18.4),
                 ecore_mhz: Some(1896),
+                ecore_max_mhz: Some(2592),
                 pcore_mhz: Some(3840),
+                pcore_max_mhz: Some(4512),
                 gpu_mhz: Some(720),
+                gpu_max_mhz: Some(1578),
                 soc_die_temp_c: Some(54.2),
                 soc_peak_temp_c: Some(59.8),
                 ssd_temp_c: Some(41.5),
+                battery_temp_c: Some(33.2),
                 gpu_working_set_bytes: 40 * 1024 * 1024 * 1024,
+                mem_bw_total_gbps: Some(32.5),
+                mem_bw_cpu_gbps: Some(24.1),
+                mem_bw_gpu_gbps: Some(6.8),
+                mem_bw_ane_gbps: Some(1.4),
+                mem_bw_media_gbps: Some(0.9),
+                display_hz: Some(120.0),
+                display_nits: Some(380.0),
+                fan_rpm: [Some(2100), Some(2250)],
+                fan_max_rpm: [Some(7826), Some(7826)],
+                gpu_throttle_events: 0,
             })
         },
-        processes: ProcessObservation::Fresh(Arc::new(ProcessSnapshot {
-            rows: Arc::from(processes),
-            total_threads: (count * 5) as u64,
-            threads_partial: false,
-            total_energy_impact: 14.5,
-        })),
+        processes: ProcessObservation::Fresh(Arc::new(ProcessSnapshot::from_rows(
+            processes,
+            (count * 5) as u64,
+            false,
+            14.5,
+        ))),
+        precomputed_flat: None,
         history: HistorySnapshot {
             cpu_total: hist_cpu,
             cpu_per_core: hist_per_core,
@@ -387,6 +418,7 @@ fn make_synthetic_snapshot(
             net_data: hist_dual,
             gpu: hist_gpu,
             soc_watts: vec![5.3; 16],
+            mem_bw_gbps: vec![32.5; 16],
         },
     })
 }
@@ -754,12 +786,12 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
         let mk_chain_snap = |rng: &mut XorShift64, rows_vec: Vec<ProcessRow>| -> Arc<SystemSnapshot> {
             let mut base = (*make_synthetic_snapshot(rng, 0, 50, false)).clone();
             let n = rows_vec.len();
-            base.processes = ProcessObservation::Fresh(Arc::new(ProcessSnapshot {
-                rows: Arc::from(rows_vec),
-                total_threads: n as u64,
-                threads_partial: false,
-                total_energy_impact: 1.0,
-            }));
+            base.processes = ProcessObservation::Fresh(Arc::new(ProcessSnapshot::from_rows(
+                rows_vec,
+                n as u64,
+                false,
+                1.0,
+            )));
             Arc::new(base)
         };
         let mut r_a = make_synthetic_snapshot(&mut rng, 1, 51, false).process_rows()[0].clone();
@@ -844,12 +876,12 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
         let wrap_rows = |rng: &mut XorShift64, rows_vec: Vec<ProcessRow>| -> Arc<SystemSnapshot> {
             let mut base = (*make_synthetic_snapshot(rng, 0, 81, false)).clone();
             let n = rows_vec.len();
-            base.processes = ProcessObservation::Fresh(Arc::new(ProcessSnapshot {
-                rows: Arc::from(rows_vec),
-                total_threads: n as u64,
-                threads_partial: false,
-                total_energy_impact: 1.0,
-            }));
+            base.processes = ProcessObservation::Fresh(Arc::new(ProcessSnapshot::from_rows(
+                rows_vec,
+                n as u64,
+                false,
+                1.0,
+            )));
             Arc::new(base)
         };
 
@@ -1008,6 +1040,9 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
         let _: () = msg_send![ctrl_obj, menuShowAppleSiliconHud: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![ctrl_obj, menuToggleKeepCpuOnTop: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![ctrl_obj, menuToggleKeepCpuOnTop: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, menuToggleHoldExitedSpikes: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, menuToggleHoldExitedSpikes: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, copy: std::ptr::null::<AnyObject>()];
     }
     // Pump both normal and adversarial NaN/Inf telemetry into the open Apple Silicon HUD!
     ctrl.fuzz_apply_snapshot(mtm, make_synthetic_snapshot(&mut rng, 40, 101, false));
@@ -1955,12 +1990,13 @@ pub fn render_synthetic_demo_screenshot(out_path: &str) {
             alloc_memory_bytes: 1024 * 1024 * 1024,
         },
         soc: None,
-        processes: ProcessObservation::Fresh(Arc::new(ProcessSnapshot {
-            rows: Arc::from(rows),
-            total_threads: 3418,
-            threads_partial: false,
-            total_energy_impact: 42.0,
-        })),
+        processes: ProcessObservation::Fresh(Arc::new(ProcessSnapshot::from_rows(
+            rows,
+            3418,
+            false,
+            42.0,
+        ))),
+        precomputed_flat: None,
         history: HistorySnapshot {
             cpu_total: cpu_hist,
             cpu_per_core: vec![vec![last_s; 60]; 14],
@@ -1973,6 +2009,7 @@ pub fn render_synthetic_demo_screenshot(out_path: &str) {
             net_data: vec![DualPoint { a: 185_000.0, b: 42_000.0 }; 60],
             gpu: vec![GpuPoint { device: 4.0, renderer: 3.0, tiler: 2.0 }; 60],
             soc_watts: vec![8.4; 60],
+            mem_bw_gbps: vec![24.0; 60],
         },
     });
 

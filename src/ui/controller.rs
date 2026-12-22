@@ -107,6 +107,8 @@ struct ControllerState {
     keep_cpu_on_top: bool,
     smooth_graphs: bool,
     menubar_meter_enabled: bool,
+    hold_exited_spikes: bool,
+    last_subtitle: String,
     display_link: Option<Retained<AnyObject>>,
     last_snap_time: Instant,
     in_live_scroll: bool,
@@ -637,6 +639,35 @@ define_class!(
                 }
             }
             self.sync_display_link();
+        }
+
+        #[unsafe(method(copy:))]
+        fn action_copy_selected_rows(&self, _sender: Option<&AnyObject>) {
+            let tsv = {
+                let table = self.ivars().state.borrow().table.clone();
+                table.and_then(|t| t.copy_selected_tsv())
+            };
+            if let Some(text) = tsv {
+                let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+                pb.clearContents();
+                pb.setString_forType(&NSString::from_str(&text), unsafe {
+                    objc2_app_kit::NSPasteboardTypeString
+                });
+            }
+        }
+
+        #[unsafe(method(menuToggleHoldExitedSpikes:))]
+        fn action_toggle_hold_exited_spikes(&self, _sender: Option<&AnyObject>) {
+            let enabled = {
+                let mut st = self.ivars().state.borrow_mut();
+                st.hold_exited_spikes = !st.hold_exited_spikes;
+                let en = st.hold_exited_spikes;
+                if let Some(ref s) = st.sampler {
+                    s.set_hold_exited_spikes(en);
+                }
+                en
+            };
+            Prefs::save_hold_exited_spikes(enabled);
         }
 
         #[unsafe(method(menuToggleMenuBarMeter:))]
@@ -1184,6 +1215,7 @@ impl AppController {
         let keep_cpu_on_top = Prefs::load_keep_cpu_on_top();
         let smooth_graphs = Prefs::load_smooth_graphs();
         let menubar_meter_enabled = Prefs::load_menubar_meter();
+        let hold_exited_spikes = Prefs::load_hold_exited_spikes();
         let sampler = startup.prewarmed_sampler.take();
 
         let this = mtm.alloc::<Self>().set_ivars(AppControllerIvars {
@@ -1210,6 +1242,8 @@ impl AppController {
                 keep_cpu_on_top,
                 smooth_graphs,
                 menubar_meter_enabled,
+                hold_exited_spikes,
+                last_subtitle: String::new(),
                 display_link: None,
                 last_snap_time: Instant::now(),
                 in_live_scroll: false,
@@ -1708,6 +1742,7 @@ impl AppController {
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
         mk_item(&view_menu, "Smooth 120Hz Graphs", sel!(menuToggleSmoothGraphs:), "", None, 2003, Some(owner));
         mk_item(&view_menu, "Menu Bar Meter", sel!(menuToggleMenuBarMeter:), "", None, 2004, Some(owner));
+        mk_item(&view_menu, "Hold Exited CPU Spikes (5s)", sel!(menuToggleHoldExitedSpikes:), "", None, 2005, Some(owner));
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
         mk_item(&view_menu, "Show Deltas for Process", sel!(menuToggleDeltas:), "", None, 2002, Some(owner));
         mk_item(&view_menu, "Inspect Process", sel!(toolbarInspect:), "i", None, 0, Some(owner));
@@ -1853,7 +1888,7 @@ impl AppController {
     fn sync_dynamic_menu(&self, mtm: MainThreadMarker, menu: &NSMenu) {
         let title = menu.title().to_string();
         let owner: &AnyObject = self.as_ref();
-        let (filter_tag, active_tab, interval_ms, dock_tag, paused, deltas, smooth, mb_on, keep_top, active_cols) = {
+        let (filter_tag, active_tab, interval_ms, dock_tag, paused, deltas, smooth, mb_on, hold_spikes, keep_top, active_cols) = {
             let st = self.ivars().state.borrow();
             let ft = match st.filter_mode {
                 FilterMode::AllProcesses => 0,
@@ -1879,6 +1914,7 @@ impl AppController {
                 deltas,
                 st.smooth_graphs,
                 st.menubar_meter_enabled,
+                st.hold_exited_spikes,
                 st.keep_cpu_on_top,
                 cols,
             )
@@ -1899,6 +1935,8 @@ impl AppController {
                             mi.setState(if smooth { 1 } else { 0 });
                         } else if tag == 2004 {
                             mi.setState(if mb_on { 1 } else { 0 });
+                        } else if tag == 2005 {
+                            mi.setState(if hold_spikes { 1 } else { 0 });
                         }
                     }
                 }
@@ -1996,21 +2034,29 @@ impl AppController {
             (st.dock_mode, sleep, st.table.clone())
         };
 
-        let mask = table.map(|t| {
-            t.compute_sample_mask(
-                has_inspector,
-                gpu_hist_open,
-                hud_open,
-                dock_mode == DockIconMode::DiskActivity,
-                dock_mode == DockIconMode::NetworkUsage,
-                menubar_on,
-            )
-        });
+        let (mask, hint) = match table {
+            Some(ref t) => (
+                Some(t.compute_sample_mask(
+                    has_inspector,
+                    gpu_hist_open,
+                    hud_open,
+                    dock_mode == DockIconMode::DiskActivity,
+                    dock_mode == DockIconMode::NetworkUsage,
+                    menubar_on,
+                )),
+                Some(t.current_policy_hint()),
+            ),
+            None => (None, None),
+        };
 
         {
             let st = self.ivars().state.borrow();
             if let Some(ref sampler) = st.sampler {
                 sampler.set_occluded_sleep(should_sleep);
+                sampler.set_hold_exited_spikes(st.hold_exited_spikes);
+                if let Some(h) = hint {
+                    sampler.set_policy_hint(h);
+                }
                 if let Some(m) = mask {
                     sampler.set_sample_mask(m);
                 }
@@ -2115,8 +2161,8 @@ impl AppController {
     }
 
     fn update_window_subtitle(&self) {
-        let (win, text) = {
-            let st = self.ivars().state.borrow();
+        let (win, text_opt) = {
+            let mut st = self.ivars().state.borrow_mut();
             let mut s = st.filter_mode.label().to_string();
             if st.table.as_ref().is_some_and(|t| t.is_showing_deltas()) {
                 s.push_str(" (Deltas)");
@@ -2137,9 +2183,15 @@ impl AppController {
             if unsafe { libc::geteuid() == 0 } {
                 s.push_str(" • Elevated");
             }
-            (st.window.clone(), s)
+            let changed = if st.last_subtitle != s {
+                st.last_subtitle = s.clone();
+                Some(s)
+            } else {
+                None
+            };
+            (st.window.clone(), changed)
         };
-        if let Some(w) = win {
+        if let (Some(w), Some(text)) = (win, text_opt) {
             w.setSubtitle(&NSString::from_str(&text));
         }
     }
@@ -2231,7 +2283,13 @@ impl AppController {
     }
 
     fn reapply_snapshot_now(&self, mtm: MainThreadMarker) {
-        let snap = self.ivars().state.borrow().latest_snap.clone();
+        let snap = {
+            let st = self.ivars().state.borrow();
+            if let (Some(s), Some(t)) = (&st.sampler, &st.table) {
+                s.set_policy_hint(t.current_policy_hint());
+            }
+            st.latest_snap.clone()
+        };
         if let Some(s) = snap {
             self.apply_snapshot_to_ui(mtm, &s);
         }

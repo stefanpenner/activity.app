@@ -309,12 +309,7 @@ fn process_observation_preserves_stale_and_handles_initial_unavailable() {
 
     // Good enumeration -> Fresh
     let row = mk_row(42, 1, 100, 15.0, "worker");
-    let snap = ProcessSnapshot {
-        rows: Arc::from(vec![row.clone()]),
-        total_threads: 12,
-        threads_partial: false,
-        total_energy_impact: 8.5,
-    };
+    let snap = ProcessSnapshot::from_rows(vec![row.clone()], 12, false, 8.5);
     let obs1 = resolve_process_observation(&mut last_good, Ok(snap));
     assert!(obs1.is_fresh());
     assert_eq!(obs1.rows().len(), 1);
@@ -1057,21 +1052,83 @@ fn apple_silicon_ioreport_unprivileged_telemetry() {
             assert!((100..=3000).contains(&g), "implausible GPU MHz: {g}");
         }
         eprintln!(
-            "[ioreport] total={:.2}W (CPU={:.2}W GPU={:.2}W ANE={:.2}W DRAM={:.2}W) P={:?}MHz E={:?}MHz GPU={:?}MHz Die={:?}°C(Pk={:?}°C) SSD={:?}°C VRAM_ceil={:.1}GB",
+            "[ioreport] total={:.2}W (Sys={:?}W) P={:?}/{:?}MHz E={:?}/{:?}MHz GPU={:?}/{:?}MHz BW={:?}GB/s(CPU={:?} GPU={:?}) Disp={:?}Hz/{:?}nits Die={:?}°C(Pk={:?}°C) SSD={:?}°C Batt={:?}°C Fans={:?}RPM VRAM_ceil={:.1}GB",
             stats.total_watts,
-            stats.cpu_watts,
-            stats.gpu_watts,
-            stats.ane_watts,
-            stats.dram_watts,
+            stats.system_watts,
             stats.pcore_mhz,
+            stats.pcore_max_mhz,
             stats.ecore_mhz,
+            stats.ecore_max_mhz,
             stats.gpu_mhz,
+            stats.gpu_max_mhz,
+            stats.mem_bw_total_gbps,
+            stats.mem_bw_cpu_gbps,
+            stats.mem_bw_gpu_gbps,
+            stats.display_hz,
+            stats.display_nits,
             stats.soc_die_temp_c,
             stats.soc_peak_temp_c,
             stats.ssd_temp_c,
+            stats.battery_temp_c,
+            stats.fan_rpm,
             stats.gpu_working_set_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         );
     }
+}
+
+#[test]
+fn smart_search_and_ecore_precomputed_order_equivalence() {
+    use activity_core::ui::table_policy::{
+        apply_table_policy, matches_search, precompute_flat_order, FilterMode, TablePolicyHint,
+    };
+
+    let mut r1 = mk_row(101, 1, 100, 62.5, "clang");
+    r1.user = "alex".into();
+    r1.exe_path = Some("/usr/bin/clang".into());
+    r1.phys_footprint = Some(800 * 1024 * 1024);
+    r1.qos_tier = Some("Initiated");
+
+    let mut r2 = mk_row(202, 1, 200, 4.0, "WindowServer");
+    r2.user = "root".into();
+    r2.phys_footprint = Some(1500 * 1024 * 1024);
+    r2.gpu_pct = Some(12.5);
+    r2.qos_tier = Some("UI");
+
+    let mut r3 = mk_row(303, 1, 300, 0.2, "backupd");
+    r3.user = "root".into();
+    r3.phys_footprint = Some(40 * 1024 * 1024);
+    r3.qos_tier = Some("Bg");
+
+    assert!(matches_search(&r1, ">50"));
+    assert!(!matches_search(&r2, ">50"));
+    assert!(matches_search(&r1, "cpu>60 /usr/bin"));
+    assert!(matches_search(&r2, "user:root mem>1g gpu"));
+    assert!(!matches_search(&r3, "user:root mem>1g"));
+    assert!(matches_search(&r3, "qos:bg pid:303"));
+
+    let rows = vec![r1, r2, r3];
+    let hint = TablePolicyHint {
+        mode: FilterMode::AllProcesses,
+        sort_col: ColumnId::CpuPct,
+        sort_asc: false,
+        search_query: "mem>500m".into(),
+    };
+    let pre = precompute_flat_order(&rows, 501, &hint).expect("flat precompute");
+    let mut t_pre = TreeState::new();
+    let mut t_direct = TreeState::new();
+    t_pre.apply_flat(&pre.nodes);
+    apply_table_policy(
+        &mut t_direct,
+        &rows,
+        hint.mode,
+        hint.sort_col,
+        hint.sort_asc,
+        &hint.search_query,
+        501,
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(t_pre.children_of(None), t_direct.children_of(None));
+    assert_eq!(t_pre.children_of(None).len(), 2);
 }
 
 // ---------------------------------------------------------------------------

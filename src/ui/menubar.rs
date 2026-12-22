@@ -319,20 +319,24 @@ impl MenuBarMeter {
         }
         if let Some(ref mi) = self.silicon_item {
             if let Some(soc) = snap.soc {
-                let mut parts: Vec<String> = Vec::with_capacity(4);
+                let mut parts: Vec<String> = Vec::with_capacity(6);
                 if let Some(p) = soc.pcore_mhz {
                     parts.push(format!("P {p}MHz"));
                 }
                 if let Some(e) = soc.ecore_mhz {
                     parts.push(format!("E {e}MHz"));
                 }
-                if let Some(g) = soc.gpu_mhz {
-                    parts.push(format!("GPU {g}MHz"));
+                if let Some(bw) = soc.mem_bw_total_gbps.filter(|v| v.is_finite() && *v > 0.1) {
+                    parts.push(format!("{bw:.1}GB/s"));
                 }
-                if let Some(t) = soc.soc_die_temp_c {
-                    if t.is_finite() {
-                        parts.push(format!("Die {t:.1}°C"));
-                    }
+                if let Some(t) = soc.soc_die_temp_c.filter(|v| v.is_finite()) {
+                    parts.push(format!("Die {t:.1}°C"));
+                }
+                if let Some(f0) = soc.fan_rpm[0] {
+                    parts.push(format!("Fan {f0}RPM"));
+                }
+                if let Some(hz) = soc.display_hz.filter(|v| v.is_finite() && *v >= 1.0) {
+                    parts.push(format!("{hz:.0}Hz"));
                 }
                 if !parts.is_empty() {
                     mi.setTitle(&NSString::from_str(&parts.join(" · ")));

@@ -91,6 +91,89 @@ impl HudBarView {
     }
 }
 
+struct HudPowerRailIvars {
+    rails: Cell<[f64; 4]>, // [cpu, gpu, ane, dram] watts
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HudPowerRailIvars]
+    struct HudPowerRailView;
+
+    impl HudPowerRailView {
+        #[unsafe(method(isOpaque))]
+        fn is_opaque(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            if b.size.width <= 4.0 || b.size.height <= 2.0 {
+                return;
+            }
+            let Some(gc) = NSGraphicsContext::currentContext() else {
+                return;
+            };
+            let ctx = gc.CGContext();
+            let r = (b.size.height * 0.5).min(4.0);
+            CGContext::set_rgb_fill_color(Some(&ctx), 0.5, 0.5, 0.55, 0.20);
+            fill_pill(&ctx, b, r);
+
+            let vals = self.ivars().rails.get();
+            let total: f64 = vals.iter().copied().sum();
+            if !total.is_finite() || total <= 0.01 {
+                return;
+            }
+            // CPU Blue, GPU Purple, ANE Green, DRAM Orange
+            const COLORS: [(f64, f64, f64); 4] = [
+                (0.20, 0.58, 0.98),
+                (0.75, 0.35, 0.95),
+                (0.19, 0.82, 0.35),
+                (1.00, 0.62, 0.04),
+            ];
+            let mut x = b.origin.x;
+            for (i, &w) in vals.iter().enumerate() {
+                if w <= 0.005 {
+                    continue;
+                }
+                let seg_w = (w / total) * b.size.width;
+                if seg_w < 1.5 {
+                    continue;
+                }
+                let rect = CGRect::new(
+                    CGPoint::new(x, b.origin.y),
+                    CGSize::new((seg_w - 1.0).max(1.5).min(b.origin.x + b.size.width - x), b.size.height),
+                );
+                let (cr, cg, cb) = COLORS[i];
+                CGContext::set_rgb_fill_color(Some(&ctx), cr, cg, cb, 0.94);
+                fill_pill(&ctx, rect, r.min(rect.size.width * 0.5));
+                x += seg_w;
+            }
+        }
+    }
+);
+
+impl HudPowerRailView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(HudPowerRailIvars {
+            rails: Cell::new([0.0; 4]),
+        });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        crate::ui::optimize_non_hdr_layer(&v);
+        v
+    }
+
+    fn set_rails(&self, cpu: f64, gpu: f64, ane: f64, dram: f64) {
+        let clean = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        self.ivars()
+            .rails
+            .set([clean(cpu), clean(gpu), clean(ane), clean(dram)]);
+        self.setNeedsDisplay(true);
+    }
+}
+
 fn fill_pill(ctx: &CGContext, rect: CGRect, radius: f64) {
     let x = rect.origin.x;
     let y = rect.origin.y;
@@ -115,16 +198,23 @@ struct AppleSiliconHud {
     panel: Retained<NSPanel>,
     chip_lbl: Retained<NSTextField>,
     thermal_lbl: Retained<NSTextField>,
+    display_lbl: Retained<NSTextField>,
     watts_total_lbl: Retained<NSTextField>,
     watts_split_lbl: Retained<NSTextField>,
+    power_rail_bar: Retained<HudPowerRailView>,
     watts_graph: Retained<GraphView>,
     pcore_clk_lbl: Retained<NSTextField>,
+    pcore_bar: Retained<HudBarView>,
     ecore_clk_lbl: Retained<NSTextField>,
+    ecore_bar: Retained<HudBarView>,
     gpu_clk_lbl: Retained<NSTextField>,
-    die_temp_lbl: Retained<NSTextField>,
-    ssd_temp_lbl: Retained<NSTextField>,
+    gpu_bar: Retained<HudBarView>,
+    bw_val_lbl: Retained<NSTextField>,
+    bw_bar: Retained<HudBarView>,
     vram_val_lbl: Retained<NSTextField>,
     vram_bar: Retained<HudBarView>,
+    sensors_lbl: Retained<NSTextField>,
+    fans_lbl: Retained<NSTextField>,
 }
 
 pub struct AuxiliaryMonitors {
@@ -399,9 +489,9 @@ impl AuxiliaryMonitors {
         if let Some(ref hud) = self.apple_silicon_hud {
             return hud.panel.clone();
         }
-        let w = 392.0;
-        let h = 286.0;
-        let rect = CGRect::new(CGPoint::new(200.0, 260.0), CGSize::new(w, h));
+        let w = 428.0;
+        let h = 406.0;
+        let rect = CGRect::new(CGPoint::new(200.0, 220.0), CGSize::new(w, h));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::UtilityWindow;
@@ -417,16 +507,50 @@ impl AuxiliaryMonitors {
         panel.setLevel(NSFloatingWindowLevel);
         panel.setMovableByWindowBackground(true);
 
-        // Native translucent HUD backdrop (automatically inherits macOS Liquid Glass styling)
-        let root = NSVisualEffectView::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::ZERO, rect.size),
-        );
-        root.setMaterial(NSVisualEffectMaterial::HUDWindow);
-        root.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        root.setState(NSVisualEffectState::Active);
+        // Authentic macOS 26/27 Liquid Glass (`NSGlassEffectView`) backdrop when available,
+        // with graceful native `NSVisualEffectView` (`HUDWindow`) fallback on macOS 14/15.
+        let content_frame = CGRect::new(CGPoint::ZERO, rect.size);
+        let glass_cls = objc2::runtime::AnyClass::get(c"NSGlassEffectView");
+        let (root_for_panel, root): (Retained<NSView>, Retained<NSView>) =
+            if let Some(cls) = glass_cls {
+                let raw_glass: *mut NSView = unsafe {
+                    let alloc: *mut objc2::runtime::AnyObject = msg_send![cls, alloc];
+                    msg_send![alloc, initWithFrame: content_frame]
+                };
+                if let Some(glass_obj) = unsafe { Retained::from_raw(raw_glass) } {
+                    let inner = NSView::initWithFrame(mtm.alloc(), content_frame);
+                    unsafe {
+                        let _: () = msg_send![&*glass_obj, setCornerRadius: 14.0f64];
+                        let _: () = msg_send![&*glass_obj, setStyle: 0isize];
+                        let _: () = msg_send![&*glass_obj, setContentView: &*inner];
+                    }
+                    (glass_obj, inner)
+                } else {
+                    let vfx = NSVisualEffectView::initWithFrame(mtm.alloc(), content_frame);
+                    vfx.setMaterial(NSVisualEffectMaterial::HUDWindow);
+                    vfx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                    vfx.setState(NSVisualEffectState::Active);
+                    let v: Retained<NSView> = Retained::into_super(vfx);
+                    (v.clone(), v)
+                }
+            } else {
+                let vfx = NSVisualEffectView::initWithFrame(mtm.alloc(), content_frame);
+                vfx.setMaterial(NSVisualEffectMaterial::HUDWindow);
+                vfx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                vfx.setState(NSVisualEffectState::Active);
+                let v: Retained<NSView> = Retained::into_super(vfx);
+                (v.clone(), v)
+            };
 
-        let mk_lbl = |text: &str, x: f64, y: f64, lw: f64, lh: f64, size: f64, weight: f64, align: NSTextAlignment, secondary: bool| {
+        let mk_lbl = |text: &str,
+                      x: f64,
+                      y: f64,
+                      lw: f64,
+                      lh: f64,
+                      size: f64,
+                      weight: f64,
+                      align: NSTextAlignment,
+                      secondary: bool| {
             let l = NSTextField::labelWithString(&NSString::from_str(text), mtm);
             l.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(lw, lh)));
             l.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(size, weight)));
@@ -444,12 +568,12 @@ impl AuxiliaryMonitors {
         let pad = 14.0;
         let inner_w = w - pad * 2.0;
 
-        // Top row: Chip title + Thermal state indicator
+        // Top Header: Chip name + Thermal state pill + ProMotion Hz / Display Nits
         let chip_lbl = mk_lbl(
             "Apple Silicon",
             pad,
-            h - 28.0,
-            inner_w - 110.0,
+            h - 26.0,
+            inner_w - 130.0,
             18.0,
             13.0,
             unsafe { NSFontWeightSemibold },
@@ -457,45 +581,60 @@ impl AuxiliaryMonitors {
             false,
         );
         let thermal_lbl = mk_lbl(
-            "Thermal: Nominal",
-            w - pad - 118.0,
-            h - 27.0,
-            118.0,
+            "● Nominal",
+            w - pad - 120.0,
+            h - 25.0,
+            120.0,
             16.0,
             11.0,
             unsafe { NSFontWeightSemibold },
             NSTextAlignment::Right,
             false,
         );
+        let display_lbl = mk_lbl(
+            "ProMotion -- Hz · -- nits",
+            pad,
+            h - 42.0,
+            inner_w,
+            14.0,
+            10.0,
+            unsafe { NSFontWeightRegular },
+            NSTextAlignment::Left,
+            true,
+        );
 
-        // Power header + breakdown
+        // Power Deck: Big Total Watts + Sys Wall Power + 4-Rail Segmented Bar + Power Graph
         let watts_total_lbl = mk_lbl(
             "-- W",
             pad,
-            h - 56.0,
-            96.0,
+            h - 72.0,
+            168.0,
             24.0,
-            19.0,
+            18.0,
             unsafe { NSFontWeightBold },
             NSTextAlignment::Left,
             false,
         );
         let watts_split_lbl = mk_lbl(
-            "CPU --  GPU --  ANE --  DRAM --",
-            pad + 94.0,
-            h - 51.0,
-            inner_w - 94.0,
+            "CPU -- · GPU -- · ANE -- · DRAM --",
+            pad + 150.0,
+            h - 68.0,
+            inner_w - 150.0,
             15.0,
-            10.5,
+            10.0,
             unsafe { NSFontWeightMedium },
             NSTextAlignment::Right,
             true,
         );
+        let power_rail_bar = HudPowerRailView::new(
+            mtm,
+            CGRect::new(CGPoint::new(pad, h - 84.0), CGSize::new(inner_w, 7.0)),
+        );
+        root.addSubview(&power_rail_bar);
 
-        // Live SoC Package Power Graph
         let watts_graph = GraphView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, h - 134.0), CGSize::new(inner_w, 72.0)),
+            CGRect::new(CGPoint::new(pad, h - 154.0), CGSize::new(inner_w, 64.0)),
             GraphData::SingleArea {
                 values: Vec::new(),
                 fixed_max: None,
@@ -507,14 +646,12 @@ impl AuxiliaryMonitors {
         );
         root.addSubview(&watts_graph);
 
-        // Clocks section (left column) & Sensors section (right column)
-        let col_w = (inner_w - 12.0) * 0.5;
-        let right_x = pad + col_w + 12.0;
+        // Live Silicon Clocks (3 Horizontal Meter Gauges scaled to pmgr max DVFS clocks)
         let _clk_hdr = mk_lbl(
-            "LIVE SILICON CLOCKS",
+            "LIVE SILICON DVFS CLOCKS",
             pad,
-            h - 156.0,
-            col_w,
+            h - 174.0,
+            inner_w,
             13.0,
             9.5,
             unsafe { NSFontWeightSemibold },
@@ -524,88 +661,92 @@ impl AuxiliaryMonitors {
         let pcore_clk_lbl = mk_lbl(
             "P-Cluster: -- MHz",
             pad,
-            h - 174.0,
-            col_w,
-            16.0,
-            11.5,
+            h - 191.0,
+            inner_w,
+            15.0,
+            11.0,
             unsafe { NSFontWeightMedium },
             NSTextAlignment::Left,
             false,
         );
+        let pcore_bar = HudBarView::new(
+            mtm,
+            CGRect::new(CGPoint::new(pad, h - 201.0), CGSize::new(inner_w, 6.0)),
+            (0.20, 0.58, 0.98),
+        );
+        root.addSubview(&pcore_bar);
+
         let ecore_clk_lbl = mk_lbl(
             "E-Cluster: -- MHz",
             pad,
-            h - 192.0,
-            col_w,
-            16.0,
-            11.5,
+            h - 220.0,
+            inner_w,
+            15.0,
+            11.0,
             unsafe { NSFontWeightMedium },
             NSTextAlignment::Left,
             false,
         );
+        let ecore_bar = HudBarView::new(
+            mtm,
+            CGRect::new(CGPoint::new(pad, h - 230.0), CGSize::new(inner_w, 6.0)),
+            (0.19, 0.82, 0.35),
+        );
+        root.addSubview(&ecore_bar);
+
         let gpu_clk_lbl = mk_lbl(
             "GPU Core:  -- MHz",
             pad,
-            h - 210.0,
-            col_w,
-            16.0,
-            11.5,
+            h - 249.0,
+            inner_w,
+            15.0,
+            11.0,
             unsafe { NSFontWeightMedium },
             NSTextAlignment::Left,
             false,
         );
+        let gpu_bar = HudBarView::new(
+            mtm,
+            CGRect::new(CGPoint::new(pad, h - 259.0), CGSize::new(inner_w, 6.0)),
+            (0.75, 0.35, 0.95),
+        );
+        root.addSubview(&gpu_bar);
 
-        let _temp_hdr = mk_lbl(
-            "THERMAL SENSORS",
-            right_x,
-            h - 156.0,
-            col_w,
+        // Unified Memory Bandwidth (PMP/DCS BW) + Metal GPU Working Set
+        let _bw_hdr = mk_lbl(
+            "UNIFIED MEMORY BANDWIDTH",
+            pad,
+            h - 282.0,
+            inner_w * 0.48,
             13.0,
             9.5,
             unsafe { NSFontWeightSemibold },
             NSTextAlignment::Left,
             true,
         );
-        let die_temp_lbl = mk_lbl(
-            "SoC Die: -- °C",
-            right_x,
-            h - 174.0,
-            col_w,
-            16.0,
-            11.5,
-            unsafe { NSFontWeightMedium },
-            NSTextAlignment::Left,
-            false,
-        );
-        let ssd_temp_lbl = mk_lbl(
-            "SSD NAND: -- °C",
-            right_x,
-            h - 192.0,
-            col_w,
-            16.0,
-            11.5,
-            unsafe { NSFontWeightMedium },
-            NSTextAlignment::Left,
-            false,
-        );
-        let _hint_lbl = mk_lbl(
-            "Zero-root IOReport + HID",
-            right_x,
-            h - 210.0,
-            col_w,
-            15.0,
-            10.0,
-            unsafe { NSFontWeightRegular },
-            NSTextAlignment::Left,
-            true,
-        );
-
-        // Metal Unified GPU Working Set bar
-        let _vram_hdr = mk_lbl(
-            "METAL UNIFIED GPU WORKING SET",
-            pad,
-            40.0,
+        let bw_val_lbl = mk_lbl(
+            "-- GB/s",
+            pad + inner_w * 0.42,
+            h - 283.0,
             inner_w * 0.58,
+            15.0,
+            10.5,
+            unsafe { NSFontWeightMedium },
+            NSTextAlignment::Right,
+            false,
+        );
+        let bw_bar = HudBarView::new(
+            mtm,
+            CGRect::new(CGPoint::new(pad, h - 295.0), CGSize::new(inner_w, 7.0)),
+            (0.22, 0.83, 0.98),
+        );
+        root.addSubview(&bw_bar);
+
+        let _vram_hdr = mk_lbl(
+            "METAL GPU WORKING SET",
+            pad,
+            h - 318.0,
+            inner_w * 0.50,
             13.0,
             9.5,
             unsafe { NSFontWeightSemibold },
@@ -614,38 +755,80 @@ impl AuxiliaryMonitors {
         );
         let vram_val_lbl = mk_lbl(
             "-- / --",
-            pad + inner_w * 0.55,
-            39.0,
-            inner_w * 0.45,
+            pad + inner_w * 0.50,
+            h - 319.0,
+            inner_w * 0.50,
             15.0,
-            11.0,
+            10.5,
             unsafe { NSFontWeightMedium },
             NSTextAlignment::Right,
             false,
         );
         let vram_bar = HudBarView::new(
             mtm,
-            CGRect::new(CGPoint::new(pad, 20.0), CGSize::new(inner_w, 10.0)),
+            CGRect::new(CGPoint::new(pad, h - 331.0), CGSize::new(inner_w, 7.0)),
             (0.20, 0.58, 0.98),
         );
         root.addSubview(&vram_bar);
 
-        panel.setContentView(Some(&root));
+        // Thermals & Active Cooling Footer Strip
+        let _th_hdr = mk_lbl(
+            "THERMAL SENSORS & COOLING",
+            pad,
+            52.0,
+            inner_w,
+            13.0,
+            9.5,
+            unsafe { NSFontWeightSemibold },
+            NSTextAlignment::Left,
+            true,
+        );
+        let sensors_lbl = mk_lbl(
+            "Die -- °C  ·  SSD -- °C  ·  Batt -- °C",
+            pad,
+            34.0,
+            inner_w,
+            15.0,
+            11.0,
+            unsafe { NSFontWeightMedium },
+            NSTextAlignment::Left,
+            false,
+        );
+        let fans_lbl = mk_lbl(
+            "Cooling Fans: --",
+            pad,
+            15.0,
+            inner_w,
+            15.0,
+            10.5,
+            unsafe { NSFontWeightRegular },
+            NSTextAlignment::Left,
+            true,
+        );
+
+        panel.setContentView(Some(&root_for_panel));
         let ret = panel.clone();
         self.apple_silicon_hud = Some(AppleSiliconHud {
             panel,
             chip_lbl,
             thermal_lbl,
+            display_lbl,
             watts_total_lbl,
             watts_split_lbl,
+            power_rail_bar,
             watts_graph,
             pcore_clk_lbl,
+            pcore_bar,
             ecore_clk_lbl,
+            ecore_bar,
             gpu_clk_lbl,
-            die_temp_lbl,
-            ssd_temp_lbl,
+            gpu_bar,
+            bw_val_lbl,
+            bw_bar,
             vram_val_lbl,
             vram_bar,
+            sensors_lbl,
+            fans_lbl,
         });
         ret
     }
@@ -739,38 +922,92 @@ impl AuxiliaryMonitors {
                     let gw = clean(soc.gpu_watts);
                     let aw = clean(soc.ane_watts);
                     let dw = clean(soc.dram_watts);
-                    hud.watts_total_lbl
-                        .setStringValue(&NSString::from_str(&format!("{tot:.1} W")));
-                    hud.watts_split_lbl.setStringValue(&NSString::from_str(&format!(
-                        "CPU {cw:.1}W  GPU {gw:.1}W  ANE {aw:.1}W  DRAM {dw:.1}W"
-                    )));
 
-                    let fmt_mhz = |prefix: &str, mhz: Option<u32>| match mhz {
-                        Some(m) => format!("{prefix}{m} MHz"),
-                        None => format!("{prefix}-- MHz"),
-                    };
-                    hud.pcore_clk_lbl
-                        .setStringValue(&NSString::from_str(&fmt_mhz("P-Cluster: ", soc.pcore_mhz)));
-                    hud.ecore_clk_lbl
-                        .setStringValue(&NSString::from_str(&fmt_mhz("E-Cluster: ", soc.ecore_mhz)));
-                    hud.gpu_clk_lbl
-                        .setStringValue(&NSString::from_str(&fmt_mhz("GPU Core:  ", soc.gpu_mhz)));
-
-                    let die_str = match (soc.soc_die_temp_c, soc.soc_peak_temp_c) {
-                        (Some(avg), Some(pk)) if avg.is_finite() && pk.is_finite() => {
-                            format!("Die: {avg:.1}°C (Pk {pk:.0}°C)")
+                    // ProMotion Hz + Display Nits header strip
+                    let disp_str = match (soc.display_hz, soc.display_nits) {
+                        (Some(hz), Some(nits)) if hz.is_finite() && nits.is_finite() => {
+                            format!("Display: {:.0} Hz ProMotion · {:.0} nits", hz, nits)
                         }
-                        (Some(avg), _) if avg.is_finite() => format!("SoC Die: {avg:.1}°C"),
-                        _ => "SoC Die: -- °C".into(),
+                        (Some(hz), _) if hz.is_finite() => format!("Display: {:.0} Hz ProMotion", hz),
+                        (_, Some(nits)) if nits.is_finite() => format!("Display: {:.0} nits", nits),
+                        _ => "Zero-root IOReport · IOHID · AppleSMC · Metal".into(),
                     };
-                    hud.die_temp_lbl.setStringValue(&NSString::from_str(&die_str));
+                    hud.display_lbl.setStringValue(&NSString::from_str(&disp_str));
 
-                    let ssd_str = match soc.ssd_temp_c {
-                        Some(t) if t.is_finite() => format!("SSD NAND: {t:.1}°C"),
-                        _ => "SSD NAND: -- °C".into(),
+                    let total_str = match soc.system_watts {
+                        Some(sw) if sw.is_finite() && sw > 0.1 => {
+                            format!("{tot:.1}W SoC  ({sw:.1}W Sys)")
+                        }
+                        _ => format!("{tot:.1} W SoC"),
                     };
-                    hud.ssd_temp_lbl.setStringValue(&NSString::from_str(&ssd_str));
+                    hud.watts_total_lbl
+                        .setStringValue(&NSString::from_str(&total_str));
+                    hud.watts_split_lbl.setStringValue(&NSString::from_str(&format!(
+                        "CPU {cw:.1} · GPU {gw:.1} · ANE {aw:.1} · DRAM {dw:.1}W"
+                    )));
+                    hud.power_rail_bar.set_rails(cw, gw, aw, dw);
 
+                    let fmt_clk = |prefix: &str, mhz: Option<u32>, max_mhz: Option<u32>, extra: &str| -> (String, f64) {
+                        match (mhz, max_mhz) {
+                            (Some(m), Some(mx)) if mx > 0 => (
+                                format!("{prefix}{m} / {mx} MHz ({:.0}%){extra}", (m as f64 / mx as f64 * 100.0).min(100.0)),
+                                (m as f64) / (mx as f64),
+                            ),
+                            (Some(m), _) => (format!("{prefix}{m} MHz{extra}"), (m as f64) / 4500.0),
+                            _ => (format!("{prefix}-- MHz"), 0.0),
+                        }
+                    };
+                    let (p_str, p_frac) = fmt_clk("P-Cluster: ", soc.pcore_mhz, soc.pcore_max_mhz, "");
+                    hud.pcore_clk_lbl.setStringValue(&NSString::from_str(&p_str));
+                    hud.pcore_bar.set_fraction(p_frac, None);
+
+                    let (e_str, e_frac) = fmt_clk("E-Cluster: ", soc.ecore_mhz, soc.ecore_max_mhz, "");
+                    hud.ecore_clk_lbl.setStringValue(&NSString::from_str(&e_str));
+                    hud.ecore_bar.set_fraction(e_frac, None);
+
+                    let g_extra = if soc.gpu_throttle_events > 0 { "  ▲ Throttled" } else { "" };
+                    let (g_str, g_frac) = fmt_clk("GPU Core:  ", soc.gpu_mhz, soc.gpu_max_mhz, g_extra);
+                    hud.gpu_clk_lbl.setStringValue(&NSString::from_str(&g_str));
+                    hud.gpu_bar.set_fraction(
+                        g_frac,
+                        Some(if soc.gpu_throttle_events > 0 {
+                            (1.0, 0.45, 0.15)
+                        } else {
+                            (0.75, 0.35, 0.95)
+                        }),
+                    );
+
+                    // Unified Memory Bandwidth (GB/s across CPU / GPU / ANE / Media Engine)
+                    if let Some(bw) = soc.mem_bw_total_gbps.filter(|v| v.is_finite() && *v >= 0.0) {
+                        let c_bw = soc.mem_bw_cpu_gbps.filter(|v| v.is_finite()).unwrap_or(0.0);
+                        let g_bw = soc.mem_bw_gpu_gbps.filter(|v| v.is_finite()).unwrap_or(0.0);
+                        let a_bw = soc.mem_bw_ane_gbps.filter(|v| v.is_finite()).unwrap_or(0.0);
+                        let m_bw = soc.mem_bw_media_gbps.filter(|v| v.is_finite()).unwrap_or(0.0);
+                        let mut extra = String::new();
+                        if a_bw >= 0.1 {
+                            extra.push_str(&format!(" · ANE {a_bw:.1}"));
+                        }
+                        if m_bw >= 0.1 {
+                            extra.push_str(&format!(" · Media {m_bw:.1}"));
+                        }
+                        hud.bw_val_lbl.setStringValue(&NSString::from_str(&format!(
+                            "{bw:.1} GB/s (CPU {c_bw:.1} · GPU {g_bw:.1}{extra})"
+                        )));
+                        // Scale dynamically: smooth visual response from idle (0..120 GB/s) up to peak
+                        let bw_scale = snap
+                            .history
+                            .mem_bw_gbps
+                            .iter()
+                            .copied()
+                            .fold(100.0f32, f32::max)
+                            .max(100.0) as f64;
+                        hud.bw_bar.set_fraction((bw as f64) / bw_scale, None);
+                    } else {
+                        hud.bw_val_lbl.setStringValue(&NSString::from_str("-- GB/s"));
+                        hud.bw_bar.set_fraction(0.0, None);
+                    }
+
+                    // Metal Unified GPU Working Set
                     let ceiling = soc.gpu_working_set_bytes.max(snap.memory.total_memory / 2);
                     let in_use = snap.gpu.in_use_memory_bytes;
                     let frac = if ceiling > 0 {
@@ -791,6 +1028,42 @@ impl AuxiliaryMonitors {
                         format_bytes_mem(in_use),
                         format_bytes_mem(ceiling),
                     )));
+
+                    // Thermals + Dual Fan RPM Strip
+                    let die_part = match (soc.soc_die_temp_c, soc.soc_peak_temp_c) {
+                        (Some(avg), Some(pk)) if avg.is_finite() && pk.is_finite() => {
+                            format!("Die {avg:.1}°C (Pk {pk:.0}°C)")
+                        }
+                        (Some(avg), _) if avg.is_finite() => format!("Die {avg:.1}°C"),
+                        _ => "Die --°C".into(),
+                    };
+                    let ssd_part = match soc.ssd_temp_c {
+                        Some(t) if t.is_finite() => format!("SSD {t:.1}°C"),
+                        _ => "SSD --°C".into(),
+                    };
+                    let batt_part = match soc.battery_temp_c {
+                        Some(t) if t.is_finite() => format!("Batt {t:.1}°C"),
+                        _ => String::new(),
+                    };
+                    let sensors_str = if batt_part.is_empty() {
+                        format!("{die_part}  ·  {ssd_part}")
+                    } else {
+                        format!("{die_part}  ·  {ssd_part}  ·  {batt_part}")
+                    };
+                    hud.sensors_lbl.setStringValue(&NSString::from_str(&sensors_str));
+
+                    let fan_str = match (soc.fan_rpm[0], soc.fan_rpm[1]) {
+                        (Some(f0), Some(f1)) => {
+                            let pct = soc.fan_max_rpm[0]
+                                .filter(|&mx| mx > 0)
+                                .map(|mx| format!(" ({:.0}%)", ((f0.max(f1) as f64) / (mx as f64) * 100.0).min(100.0)))
+                                .unwrap_or_default();
+                            format!("Cooling Fans: {f0} / {f1} RPM{pct}")
+                        }
+                        (Some(f0), None) => format!("Cooling Fan: {f0} RPM"),
+                        _ => "Cooling: Fanless / Passive".into(),
+                    };
+                    hud.fans_lbl.setStringValue(&NSString::from_str(&fan_str));
                 } else {
                     hud.watts_total_lbl.setStringValue(&NSString::from_str("-- W"));
                     hud.watts_split_lbl

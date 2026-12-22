@@ -3,7 +3,8 @@
 use crate::format::*;
 use crate::tcb::identity::ProcKey;
 use crate::tcb::math::ComputedMemoryStats;
-use crate::tcb::view_state::ProcLifecycle;
+use crate::tcb::view_state::{ProcLifecycle, TreeNode};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const HISTORY_LEN: usize = 120;
@@ -842,9 +843,37 @@ impl ProcessRow {
 #[derive(Clone, Debug)]
 pub struct ProcessSnapshot {
     pub rows: Arc<[ProcessRow]>,
+    pub idx_by_key: HashMap<ProcKey, usize>,
     pub total_threads: u64,
     pub threads_partial: bool,
     pub total_energy_impact: f64,
+}
+
+impl ProcessSnapshot {
+    pub fn from_rows(
+        rows: Vec<ProcessRow>,
+        total_threads: u64,
+        threads_partial: bool,
+        total_energy_impact: f64,
+    ) -> Self {
+        let mut idx_by_key = HashMap::with_capacity(rows.len());
+        for (i, r) in rows.iter().enumerate() {
+            idx_by_key.insert(r.key, i);
+        }
+        Self {
+            rows: Arc::from(rows),
+            idx_by_key,
+            total_threads,
+            threads_partial,
+            total_energy_impact,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PrecomputedFlatOrder {
+    pub hint_hash: u64,
+    pub nodes: Vec<TreeNode>,
 }
 
 #[derive(Clone, Debug)]
@@ -988,6 +1017,7 @@ pub struct HistorySnapshot {
     pub net_data: Vec<DualPoint>,
     pub gpu: Vec<GpuPoint>,
     pub soc_watts: Vec<f32>,
+    pub mem_bw_gbps: Vec<f32>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -997,13 +1027,28 @@ pub struct AppleSiliconStats {
     pub ane_watts: f64,
     pub dram_watts: f64,
     pub total_watts: f64,
+    pub system_watts: Option<f32>,
     pub ecore_mhz: Option<u32>,
+    pub ecore_max_mhz: Option<u32>,
     pub pcore_mhz: Option<u32>,
+    pub pcore_max_mhz: Option<u32>,
     pub gpu_mhz: Option<u32>,
+    pub gpu_max_mhz: Option<u32>,
     pub soc_die_temp_c: Option<f32>,
     pub soc_peak_temp_c: Option<f32>,
     pub ssd_temp_c: Option<f32>,
+    pub battery_temp_c: Option<f32>,
     pub gpu_working_set_bytes: u64,
+    pub mem_bw_total_gbps: Option<f32>,
+    pub mem_bw_cpu_gbps: Option<f32>,
+    pub mem_bw_gpu_gbps: Option<f32>,
+    pub mem_bw_ane_gbps: Option<f32>,
+    pub mem_bw_media_gbps: Option<f32>,
+    pub display_hz: Option<f32>,
+    pub display_nits: Option<f32>,
+    pub fan_rpm: [Option<u32>; 2],
+    pub fan_max_rpm: [Option<u32>; 2],
+    pub gpu_throttle_events: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1022,6 +1067,7 @@ pub struct SystemSnapshot {
     pub energy: SystemEnergyStats,
     pub soc: Option<AppleSiliconStats>,
     pub processes: ProcessObservation,
+    pub precomputed_flat: Option<PrecomputedFlatOrder>,
     pub history: HistorySnapshot,
 }
 

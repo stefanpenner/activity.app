@@ -132,7 +132,14 @@ fn main() {
         need_disk: tab == TabKind::Disk,
         need_network: tab == TabKind::Network,
     };
-    let prewarmed = SamplerHandle::start_prewarm(interval, initial_mask);
+    let (sort_col, sort_asc) = Prefs::load_sort(tab);
+    let initial_hint = activity_core::ui::table_policy::TablePolicyHint {
+        mode: Prefs::load_filter_mode(),
+        sort_col,
+        sort_asc,
+        search_query: String::new(),
+    };
+    let prewarmed = SamplerHandle::start_prewarm_with_hint(interval, initial_mask, Some(initial_hint));
 
     run_app(StartupConfig {
         tab,

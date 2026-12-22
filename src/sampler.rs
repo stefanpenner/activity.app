@@ -10,6 +10,7 @@
 
 use crate::model::{SystemSnapshot, UpdateInterval};
 use crate::sys::{SampleMask, TelemetryCollector};
+use crate::ui::table_policy::{precompute_flat_order, TablePolicyHint};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{
@@ -202,6 +203,8 @@ struct ControlState {
     refresh_seq: u64,
     clear_cpu_history: bool,
     enable_netstats: bool,
+    hold_exited_spikes: bool,
+    policy_hint: Option<TablePolicyHint>,
     shutdown: bool,
     windowed_pids: HashSet<i32>,
     app_names: HashMap<i32, Arc<str>>,
@@ -218,6 +221,15 @@ pub struct SamplerHandle {
 impl SamplerHandle {
     /// Starts pre-warming on line 1 of `main()` before AppKit finishes bootstrapping.
     pub fn start_prewarm(initial_interval: UpdateInterval, initial_mask: SampleMask) -> Self {
+        Self::start_prewarm_with_hint(initial_interval, initial_mask, None)
+    }
+
+    /// Starts pre-warming with an initial `TablePolicyHint` so Frame 1 arrives pre-sorted.
+    pub fn start_prewarm_with_hint(
+        initial_interval: UpdateInterval,
+        initial_mask: SampleMask,
+        initial_hint: Option<TablePolicyHint>,
+    ) -> Self {
         let ctrl = Arc::new((
             Mutex::new(ControlState {
                 interval: initial_interval,
@@ -229,6 +241,8 @@ impl SamplerHandle {
                 refresh_seq: 0,
                 clear_cpu_history: false,
                 enable_netstats: initial_mask.need_network,
+                hold_exited_spikes: false,
+                policy_hint: initial_hint,
                 shutdown: false,
                 windowed_pids: HashSet::new(),
                 app_names: HashMap::new(),
@@ -256,12 +270,20 @@ impl SamplerHandle {
                 if initial_mask.need_network {
                     collector.enable_per_proc_network();
                 }
-                let (w_pids, a_names, mask) = {
+                let (w_pids, a_names, mask, init_hint) = {
                     let g = ctrl_bg.0.lock().unwrap();
-                    (g.windowed_pids.clone(), g.app_names.clone(), g.mask)
+                    (
+                        g.windowed_pids.clone(),
+                        g.app_names.clone(),
+                        g.mask,
+                        g.policy_hint.clone(),
+                    )
                 };
-                let s0 = Arc::new(collector.sample_with_mask(&w_pids, &a_names, mask));
-                publish(&latest_bg, &cb_bg, &wakeup_bg, s0);
+                let mut s0 = collector.sample_with_mask(&w_pids, &a_names, mask);
+                if let Some(ref h) = init_hint {
+                    s0.precomputed_flat = precompute_flat_order(s0.process_rows(), s0.my_uid, h);
+                }
+                publish(&latest_bg, &cb_bg, &wakeup_bg, Arc::new(s0));
 
                 // Wait 60 ms (> 50 ms MIN_SAMPLE_DT_NS, accounting for spurious wakeups)
                 // so real % CPU is already populated before Frame 1 finishes compositing.
@@ -278,7 +300,7 @@ impl SamplerHandle {
                         g = g2;
                     }
                 }
-                let (shutdown, w_pids, a_names, mask, do_net, lpm) = {
+                let (shutdown, w_pids, a_names, mask, do_net, lpm, burst_hint) = {
                     let g = ctrl_bg.0.lock().unwrap();
                     (
                         g.shutdown,
@@ -287,6 +309,7 @@ impl SamplerHandle {
                         g.mask,
                         g.enable_netstats,
                         g.low_power_mode,
+                        g.policy_hint.clone(),
                     )
                 };
                 if shutdown {
@@ -295,8 +318,11 @@ impl SamplerHandle {
                 if do_net {
                     collector.enable_per_proc_network();
                 }
-                let s1 = Arc::new(collector.sample_with_mask(&w_pids, &a_names, mask));
-                publish(&latest_bg, &cb_bg, &wakeup_bg, s1);
+                let mut s1 = collector.sample_with_mask(&w_pids, &a_names, mask);
+                if let Some(ref h) = burst_hint {
+                    s1.precomputed_flat = precompute_flat_order(s1.process_rows(), s1.my_uid, h);
+                }
+                publish(&latest_bg, &cb_bg, &wakeup_bg, Arc::new(s1));
 
                 // Drop steady-state sampling to Apple Silicon E-cores (UTILITY / BACKGROUND)!
                 let mut cur_qos = if lpm {
@@ -313,7 +339,7 @@ impl SamplerHandle {
 
                 let mut last_seq = 0u64;
                 loop {
-                    let (paused, do_clear, do_net, mask, w_pids, a_names, want_lpm) = {
+                    let (paused, do_clear, do_net, do_spikes, hint, mask, w_pids, a_names, want_lpm) = {
                         let (lock, cvar) = &*ctrl_bg;
                         let mut g = lock.lock().unwrap();
                         if g.shutdown {
@@ -364,11 +390,15 @@ impl SamplerHandle {
                         last_seq = g.refresh_seq;
                         let clear = std::mem::take(&mut g.clear_cpu_history);
                         let net = g.enable_netstats;
+                        let spikes = g.hold_exited_spikes;
+                        let hint = g.policy_hint.clone();
                         let paused = g.paused && !seq_changed;
                         (
                             paused,
                             clear,
                             net,
+                            spikes,
+                            hint,
                             g.mask,
                             g.windowed_pids.clone(),
                             g.app_names.clone(),
@@ -392,11 +422,17 @@ impl SamplerHandle {
                     if do_net {
                         collector.enable_per_proc_network();
                     }
+                    collector.set_hold_exited_spikes(do_spikes);
                     if paused {
                         continue;
                     }
-                    let snap = Arc::new(collector.sample_with_mask(&w_pids, &a_names, mask));
-                    publish(&latest_bg, &cb_bg, &wakeup_bg, snap);
+                    let mut snap = collector.sample_with_mask(&w_pids, &a_names, mask);
+                    // Offload flat table filter & sort onto Apple Silicon E-core thread!
+                    if let Some(ref h) = hint {
+                        snap.precomputed_flat =
+                            precompute_flat_order(snap.process_rows(), snap.my_uid, h);
+                    }
+                    publish(&latest_bg, &cb_bg, &wakeup_bg, Arc::new(snap));
                 }
             })
             .expect("spawn sampler thread");
@@ -499,6 +535,23 @@ impl SamplerHandle {
         if let Ok(mut g) = lock.lock() {
             if !g.enable_netstats {
                 g.enable_netstats = true;
+                cvar.notify_one();
+            }
+        }
+    }
+
+    pub fn set_policy_hint(&self, hint: TablePolicyHint) {
+        let (lock, _) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            g.policy_hint = Some(hint);
+        }
+    }
+
+    pub fn set_hold_exited_spikes(&self, enabled: bool) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            if g.hold_exited_spikes != enabled {
+                g.hold_exited_spikes = enabled;
                 cvar.notify_one();
             }
         }

@@ -25,7 +25,7 @@ use crate::tcb::identity::ProcKey;
 use crate::tcb::view_state::{FreezeToken, ProcLifecycle, TableDiff, TreeState};
 use crate::ui::actions::ActionTarget;
 use crate::ui::prefs::Prefs;
-use crate::ui::table_policy::{apply_table_policy, FilterMode};
+use crate::ui::table_policy::{apply_table_policy, FilterMode, TablePolicyHint};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
@@ -309,12 +309,10 @@ pub struct TableState {
     pub search_query: String,
     pub pinned_selected: HashSet<ProcKey>,
     pub tree: TreeState,
-    /// Zero-copy live process population + compact O(1) index map.
+    /// Zero-copy live process population (carries its own E-core-built `idx_by_key`).
     pub live_procs: Option<Arc<ProcessSnapshot>>,
-    pub idx_by_key: HashMap<ProcKey, usize>,
-    /// Retained `Arc<ProcessSnapshot>` captured once on freeze entry (zero row cloning!).
+    /// Retained `Arc<ProcessSnapshot>` captured once on freeze entry (zero row or map cloning!).
     pub frozen_procs: Option<Arc<ProcessSnapshot>>,
-    pub frozen_idx_by_key: HashMap<ProcKey, usize>,
     pub items_by_key: HashMap<ProcKey, Retained<ProcessItem>>,
     pub selected_keys: Vec<ProcKey>,
     pub icon_cache: HashMap<String, Retained<NSImage>>,
@@ -358,9 +356,7 @@ impl TableState {
             pinned_selected: HashSet::new(),
             tree: TreeState::new(),
             live_procs: None,
-            idx_by_key: HashMap::with_capacity(768),
             frozen_procs: None,
-            frozen_idx_by_key: HashMap::new(),
             items_by_key: HashMap::with_capacity(768),
             selected_keys: Vec::new(),
             icon_cache: HashMap::new(),
@@ -407,7 +403,6 @@ impl TableState {
     pub fn freeze_locked(&mut self) -> FreezeToken {
         if !self.tree.is_frozen() {
             self.frozen_procs = self.live_procs.clone();
-            self.frozen_idx_by_key = self.idx_by_key.clone();
         }
         self.tree.freeze()
     }
@@ -417,20 +412,19 @@ impl TableState {
         self.tree.unfreeze(token);
         if !self.tree.is_frozen() {
             self.frozen_procs = None;
-            self.frozen_idx_by_key.clear();
         }
     }
 
     pub fn row_ref(&self, key: ProcKey) -> Option<&ProcessRow> {
-        if let Some(&idx) = self.idx_by_key.get(&key) {
-            if let Some(ref ps) = self.live_procs {
+        if let Some(ref ps) = self.live_procs {
+            if let Some(&idx) = ps.idx_by_key.get(&key) {
                 if let Some(r) = ps.rows.get(idx) {
                     return Some(r);
                 }
             }
         }
-        if let Some(&idx) = self.frozen_idx_by_key.get(&key) {
-            if let Some(ref ps) = self.frozen_procs {
+        if let Some(ref ps) = self.frozen_procs {
+            if let Some(&idx) = ps.idx_by_key.get(&key) {
                 if let Some(r) = ps.rows.get(idx) {
                     return Some(r);
                 }
@@ -1140,7 +1134,6 @@ impl ProcessTable {
         unsafe { outline.setMenu(Some(&menu)) };
 
         scroll.setDocumentView(Some(&outline));
-        crate::ui::optimize_non_hdr_layer(&outline);
 
         let table = Self {
             scroll,
@@ -1599,7 +1592,8 @@ impl ProcessTable {
         }
 
         let plan = {
-            let mut st = self.delegate.ivars().state.borrow_mut();
+            let mut st_guard = self.delegate.ivars().state.borrow_mut();
+            let st = &mut *st_guard;
             let forced_reload = std::mem::take(&mut st.needs_full_reload);
 
             let (ps_opt, rows): (Option<Arc<ProcessSnapshot>>, &[ProcessRow]) = match &snap.processes
@@ -1616,34 +1610,75 @@ impl ProcessTable {
             let search = st.search_query.clone();
             let pinned = st.pinned_selected.clone();
 
-            let mut diff = apply_table_policy(
-                &mut st.tree,
-                rows,
+            // Zero P-core sort/filter fast path: reuse E-core sampler's pre-sorted flat order!
+            let cur_hint_hash = TablePolicyHint {
                 mode,
                 sort_col,
                 sort_asc,
-                &search,
-                snap.my_uid,
-                &pinned,
-            );
+                search_query: search.clone(),
+            }
+            .hint_hash();
+            let mut diff = if !st.tree.is_frozen()
+                && !mode.is_hierarchical()
+                && mode != FilterMode::SelectedProcesses
+            {
+                if let Some(ref pre) = snap.precomputed_flat {
+                    if pre.hint_hash == cur_hint_hash {
+                        st.tree.apply_flat(&pre.nodes)
+                    } else {
+                        apply_table_policy(
+                            &mut st.tree,
+                            rows,
+                            mode,
+                            sort_col,
+                            sort_asc,
+                            &search,
+                            snap.my_uid,
+                            &pinned,
+                        )
+                    }
+                } else {
+                    apply_table_policy(
+                        &mut st.tree,
+                        rows,
+                        mode,
+                        sort_col,
+                        sort_asc,
+                        &search,
+                        snap.my_uid,
+                        &pinned,
+                    )
+                }
+            } else {
+                apply_table_policy(
+                    &mut st.tree,
+                    rows,
+                    mode,
+                    sort_col,
+                    sort_asc,
+                    &search,
+                    snap.my_uid,
+                    &pinned,
+                )
+            };
             if forced_reload {
                 diff = TableDiff::Reload;
             }
 
             let prev_procs = st.live_procs.clone();
-            st.idx_by_key.clear();
-            let mut live_keys = HashSet::with_capacity(rows.len());
-            for (idx, r) in rows.iter().enumerate() {
-                live_keys.insert(r.key);
-                st.idx_by_key.insert(r.key, idx);
-            }
             st.live_procs = ps_opt;
 
             if !st.tree.is_frozen() {
-                if st.show_deltas {
-                    st.delta_baselines.retain(|k, _| live_keys.contains(k));
+                if let Some(ref ps) = st.live_procs {
+                    if st.show_deltas {
+                        st.delta_baselines.retain(|k, _| ps.idx_by_key.contains_key(k));
+                    }
+                    st.last_exact_row_hashes
+                        .retain(|k, _| ps.idx_by_key.contains_key(k));
+                } else {
+                    st.delta_baselines.clear();
+                    st.last_exact_row_hashes.clear();
                 }
-                st.last_exact_row_hashes.retain(|k, _| live_keys.contains(k));
             }
 
             let is_hier = st.tree.committed_hierarchical();
@@ -1662,9 +1697,13 @@ impl ProcessTable {
 
             if diff == TableDiff::UpdateVisibleInPlace && (is_hier || boundary_synced || new_flat_keys.is_empty()) {
                 if !st.tree.is_frozen() {
-                    st.items_by_key.retain(|k, _| live_keys.contains(k));
+                    if let Some(ref ps) = st.live_procs {
+                        st.items_by_key.retain(|k, _| ps.idx_by_key.contains_key(k));
+                    } else {
+                        st.items_by_key.clear();
+                    }
                 }
-                let dirty = Self::collect_dirty_visible_rows(&mut st, visible_range);
+                let dirty = Self::collect_dirty_visible_rows(st, visible_range);
                 ApplyPlan::InPlace(dirty)
             } else if !forced_reload
                 && !is_hier
@@ -1685,7 +1724,11 @@ impl ProcessTable {
                     }
                 } else {
                     if !st.tree.is_frozen() {
-                        st.items_by_key.retain(|k, _| live_keys.contains(k));
+                        if let Some(ref ps) = st.live_procs {
+                            st.items_by_key.retain(|k, _| ps.idx_by_key.contains_key(k));
+                        } else {
+                            st.items_by_key.clear();
+                        }
                     }
                     st.last_full_reload_reason = "diff_exceeded_max_ops";
                     let selected = st.selected_keys.clone();
@@ -1698,7 +1741,11 @@ impl ProcessTable {
                 }
             } else {
                 if !st.tree.is_frozen() {
-                    st.items_by_key.retain(|k, _| live_keys.contains(k));
+                    if let Some(ref ps) = st.live_procs {
+                        st.items_by_key.retain(|k, _| ps.idx_by_key.contains_key(k));
+                    } else {
+                        st.items_by_key.clear();
+                    }
                 }
                 st.last_full_reload_reason = if forced_reload {
                     "forced_reload"
@@ -1943,6 +1990,43 @@ impl ProcessTable {
     pub fn capture_selected_targets(&self) -> Vec<ActionTarget> {
         let rows = self.capture_selected_rows();
         rows.iter().map(ActionTarget::capture_from_row).collect()
+    }
+
+    pub fn current_policy_hint(&self) -> TablePolicyHint {
+        let st = self.delegate.ivars().state.borrow();
+        TablePolicyHint {
+            mode: st.filter_mode,
+            sort_col: st.sort_col,
+            sort_asc: st.sort_asc,
+            search_query: st.search_query.clone(),
+        }
+    }
+
+    /// Formats all currently selected rows across visible columns as clean TSV for `Cmd+C`.
+    pub fn copy_selected_tsv(&self) -> Option<String> {
+        let keys = read_selected_keys_from_outline(&self.outline);
+        if keys.is_empty() {
+            return None;
+        }
+        let st = self.delegate.ivars().state.borrow();
+        let mut out = String::with_capacity(keys.len() * 96);
+        for (i, col) in st.columns.iter().enumerate() {
+            if i > 0 {
+                out.push('\t');
+            }
+            out.push_str(col.title());
+        }
+        out.push('\n');
+        for key in keys {
+            for (i, &col) in st.columns.iter().enumerate() {
+                if i > 0 {
+                    out.push('\t');
+                }
+                out.push_str(&st.format_cell_for(key, col));
+            }
+            out.push('\n');
+        }
+        Some(out)
     }
 
     pub fn capture_selected_rows(&self) -> Vec<ProcessRow> {

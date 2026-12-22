@@ -158,6 +158,21 @@ impl Prefs {
         d.setBool_forKey(val, &k);
     }
 
+    pub fn load_hold_exited_spikes() -> bool {
+        let d = Self::defaults();
+        let k = NSString::from_str("ActivityRS.HoldExitedSpikes");
+        d.boolForKey(&k)
+    }
+
+    pub fn save_hold_exited_spikes(val: bool) {
+        if !Self::persist_enabled() {
+            return;
+        }
+        let d = Self::defaults();
+        let k = NSString::from_str("ActivityRS.HoldExitedSpikes");
+        d.setBool_forKey(val, &k);
+    }
+
     pub fn load_columns(tab: TabKind) -> Vec<ColumnId> {
         let d = Self::defaults();
         let k = NSString::from_str(&format!("ActivityRS.Columns.{}", tab as usize));

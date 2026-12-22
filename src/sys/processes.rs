@@ -134,6 +134,14 @@ pub fn compute_energy_impact(
     Some((c + w).max(0.0))
 }
 
+struct SpikeGhost {
+    row: ProcessRow,
+    expires_abs_ns: u64,
+}
+
+const SPIKE_GHOST_THRESHOLD_CPU: f64 = 15.0;
+const SPIKE_GHOST_TTL_NS: u64 = 5_000_000_000;
+
 pub struct ProcessCollector {
     timebase: CpuTimebase,
     num_cpus: usize,
@@ -150,6 +158,10 @@ pub struct ProcessCollector {
     /// Tracks `(pid, start_sec, start_usec) -> Mach key` so a single-tick transient `rusage`
     /// error preserves cache entries without EVER upgrading `Wall -> Mach` on the glitch tick.
     wall_to_recent_mach: HashMap<(i32, i64, i32), ProcKey>,
+    /// Optional Transient Spike Catcher: holds recently exited high-CPU processes for 5s.
+    hold_exited_spikes: bool,
+    last_high_cpu_rows: HashMap<ProcKey, ProcessRow>,
+    spike_ghosts: HashMap<ProcKey, SpikeGhost>,
 }
 
 impl ProcessCollector {
@@ -168,6 +180,17 @@ impl ProcessCollector {
             prev_samples: HashMap::new(),
             energy_score_accum: HashMap::new(),
             wall_to_recent_mach: HashMap::new(),
+            hold_exited_spikes: false,
+            last_high_cpu_rows: HashMap::new(),
+            spike_ghosts: HashMap::new(),
+        }
+    }
+
+    pub fn set_hold_exited_spikes(&mut self, enabled: bool) {
+        self.hold_exited_spikes = enabled;
+        if !enabled {
+            self.last_high_cpu_rows.clear();
+            self.spike_ghosts.clear();
         }
     }
 
@@ -288,7 +311,7 @@ impl ProcessCollector {
         let mut path_buf = [0u8; 4096];
 
         self.tick_seq = self.tick_seq.wrapping_add(1);
-        let tick_bucket = (self.tick_seq % 8) as i32;
+        let tick_bucket = (self.tick_seq % 16) as i32;
 
         let kinfo_buf = std::mem::take(&mut self.kinfo_buf);
         let is_elevated = self.is_elevated;
@@ -631,7 +654,7 @@ impl ProcessCollector {
                 if !is_restricted && lifecycle != ProcLifecycle::Zombie {
                     let cached = self.task_cache.get(&key).copied();
                     let should_query = need_taskall
-                        && (cached.is_none() || proc_was_active || (pid % 8) == tick_bucket);
+                        && (cached.is_none() || proc_was_active || (pid % 16) == tick_bucket);
                     if should_query {
                         let mut ti = MaybeUninit::<ProcTaskAllInfo>::zeroed();
                         let r = unsafe {
@@ -793,13 +816,42 @@ impl ProcessCollector {
         self.energy_score_accum.retain(|k, _| keep(k));
         self.wall_to_recent_mach = next_wall_to_mach;
         self.kinfo_buf = kinfo_buf;
+
+        // Optional Transient Spike Catcher: keep recently exited high-CPU processes dimmed
+        // for 5s so short-lived compiler/worker bursts remain visible and inspectable.
+        if self.hold_exited_spikes {
+            let now_ns = self.now_abs_ns();
+            for (k, mut old_row) in self.last_high_cpu_rows.drain() {
+                if !live_keys.contains(&k) {
+                    old_row.lifecycle = ProcLifecycle::Terminated;
+                    self.spike_ghosts.insert(
+                        k,
+                        SpikeGhost {
+                            row: old_row,
+                            expires_abs_ns: now_ns.saturating_add(SPIKE_GHOST_TTL_NS),
+                        },
+                    );
+                }
+            }
+            for r in &rows {
+                if r.cpu_pct.unwrap_or(0.0) >= SPIKE_GHOST_THRESHOLD_CPU {
+                    self.last_high_cpu_rows.insert(r.key, r.clone());
+                }
+            }
+            self.spike_ghosts
+                .retain(|k, g| !live_keys.contains(k) && now_ns < g.expires_abs_ns);
+            for g in self.spike_ghosts.values() {
+                rows.push(g.row.clone());
+            }
+        }
+
         self.live_keys_scratch = live_keys;
 
-        Ok(ProcessSnapshot {
-            rows: Arc::from(rows),
+        Ok(ProcessSnapshot::from_rows(
+            rows,
             total_threads,
             threads_partial,
             total_energy_impact,
-        })
+        ))
     }
 }
