@@ -109,25 +109,22 @@ activity-rs --always-sample   # Keep sampling when hidden/occluded (for benchmar
 
 ## Releases, Local Signing & Sparkle Auto-Updates
 
-**Activity.app** uses **local-only signing & releases** (no CI secrets) with **Sparkle 2** EdDSA-signed auto-updates (`Activity Monitor → Check for Updates…`):
+**Activity.app** uses local-only signing and releases (matching `command-space` — zero CI secrets) with **Sparkle 2** EdDSA-signed auto-updates (`Activity Monitor → Check for Updates…`, feed at `releases/latest/download/appcast.xml`):
 
 ```bash
-# Build, verify (TCB <= 1k LOC + all tests + 1,000-step UI fuzzer + symbol quarantine),
-# embed Sparkle.framework, sign inside-out with local Developer ID cert (or --adhoc),
-# package Activity-v<ver>-arm64.zip, EdDSA-sign, and update appcast.xml:
-./scripts/release.sh
+# Dry-run local signed release (TCB <= 1k LOC + release tests + 1,000-step UI fuzzer,
+# embeds Sparkle 2, signs inside-out with local Developer ID cert, creates .zip + .dmg,
+# signs & verifies dist/appcast.xml from macOS Keychain):
+./scripts/release.sh 0.1.0 --dry-run
 
-# Same + commit appcast.xml, tag v<ver>, push, and publish to GitHub Releases via `gh`:
-./scripts/release.sh --publish
+# Build, Sparkle-sign, tag v0.1.0, push, and publish .dmg + .zip + appcast.xml via `gh`:
+./scripts/release.sh 0.1.0
 
-# Optional: notarize & staple locally before zipping:
-NOTARY_PROFILE="<keychain-profile>" ./scripts/release.sh --publish
-
-# Force ad-hoc (-) signing without a Developer ID certificate:
-./scripts/release.sh --adhoc
+# Bundle locally with Sparkle 2 embedded:
+./scripts/bundle.sh --fetch-sparkle --zip --dmg
 ```
 
-> Sparkle's EdDSA private signing key stays strictly in your local macOS Keychain (`dev.stefanpenner.activity-rs`); only the public verification key ([`sparkle.pub`](sparkle.pub)) and signed [`appcast.xml`](appcast.xml) are committed to the repository.
+> Sparkle's EdDSA private key stays strictly in your local macOS Keychain (`generate_keys`), and `appcast.xml` is uploaded directly to GitHub Releases rather than committed to `main`.
 
 ## Verification
 
