@@ -7,7 +7,7 @@
 
 use crate::format::*;
 use crate::model::{SystemSnapshot, TabKind};
-use crate::ui::graphs::{draw_graph, GraphData};
+use crate::ui::graphs::{draw_graph_with_phase, GraphData};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
@@ -26,6 +26,7 @@ struct FooterDrawState {
     tab: TabKind,
     disk_show_data: bool,
     net_show_data: bool,
+    smooth_phase: f64,
     snap: Option<Arc<SystemSnapshot>>,
 }
 
@@ -121,9 +122,9 @@ define_class!(
             let ctx = gc.CGContext();
             let dark = is_dark_appearance();
 
-            let (tab, disk_data, net_data, snap_opt) = {
+            let (tab, disk_data, net_data, smooth_phase, snap_opt) = {
                 let st = self.ivars().state.borrow();
-                (st.tab, st.disk_show_data, st.net_show_data, st.snap.clone())
+                (st.tab, st.disk_show_data, st.net_show_data, st.smooth_phase, st.snap.clone())
             };
 
             // Match Apple Activity Monitor footer background rgb(36,35,36) in Dark Mode
@@ -170,7 +171,16 @@ define_class!(
                 CGContext::set_rgb_fill_color(Some(&ctx), 0.975, 0.975, 0.975, 1.0);
             }
             CGContext::fill_rect(Some(&ctx), card);
-            self.draw_tab_contents(&ctx, card, dark, tab, disk_data, net_data, snap_opt.as_deref());
+            self.draw_tab_contents(
+                &ctx,
+                card,
+                dark,
+                tab,
+                disk_data,
+                net_data,
+                smooth_phase,
+                snap_opt.as_deref(),
+            );
             CGContext::restore_g_state(Some(&ctx));
 
             // Crisp 1pt rounded card border matching Apple's rgb(166,166,166)
@@ -209,6 +219,7 @@ impl BottomFooterView {
                 tab: initial_tab,
                 disk_show_data: false,
                 net_show_data: false,
+                smooth_phase: 0.0,
                 snap: None,
             }),
             attrs_key_left: make_text_attrs(&key_font, &lbl, NSTextAlignment::Left),
@@ -332,6 +343,7 @@ impl BottomFooterView {
         tab: TabKind,
         disk_data: bool,
         net_data: bool,
+        smooth_phase: f64,
         snap: Option<&SystemSnapshot>,
     ) {
         let cx = card.origin.x;
@@ -383,7 +395,7 @@ impl BottomFooterView {
                 self.draw_row(ctx, cx, side_w, cy + ch - 63.0, "Idle:", &idle, ValTint::Normal, false, dark);
 
                 self.draw_zone_header(ctx, x1, mid_w, card, "CPU LOAD", dark);
-                draw_graph(
+                draw_graph_with_phase(
                     ctx,
                     CGRect::new(
                         CGPoint::new(x1 + 1.0, cy + 1.0),
@@ -391,6 +403,7 @@ impl BottomFooterView {
                     ),
                     &GraphData::CpuStacked(hist),
                     false,
+                    smooth_phase,
                 );
 
                 self.draw_row(ctx, x2, side_w, cy + ch - 23.0, "Threads:", &threads, ValTint::Normal, true, dark);
@@ -433,7 +446,7 @@ impl BottomFooterView {
                 };
 
                 self.draw_zone_header(ctx, cx, left_w, card, "MEMORY PRESSURE", dark);
-                draw_graph(
+                draw_graph_with_phase(
                     ctx,
                     CGRect::new(
                         CGPoint::new(cx + 1.0, cy + 1.0),
@@ -441,6 +454,7 @@ impl BottomFooterView {
                     ),
                     &GraphData::MemoryPressure(hist),
                     false,
+                    smooth_phase,
                 );
 
                 // Middle zone: 4 rows at exact measured Apple Y coordinates (dividers at 79, 59, 39)
@@ -517,7 +531,7 @@ impl BottomFooterView {
                 };
 
                 self.draw_zone_header(ctx, cx, side_w, card, "ENERGY IMPACT", dark);
-                draw_graph(
+                draw_graph_with_phase(
                     ctx,
                     CGRect::new(
                         CGPoint::new(cx + 1.0, cy + 1.0),
@@ -531,16 +545,21 @@ impl BottomFooterView {
                         b: 0.14,
                     },
                     false,
+                    smooth_phase,
                 );
 
-                // Middle zone: battery stats aligned to bottom 3 rows matching Apple Energy tab!
+                // Middle zone: optional Apple Silicon IOReport live SoC Watts + battery stats!
+                if let Some(soc) = snap.and_then(|s| s.soc).filter(|s| s.total_watts >= 0.01) {
+                    let soc_val = format!("{:.1} W", soc.total_watts);
+                    self.draw_row(ctx, x1, mid_w, cy + ch - 23.0, "SoC power:", &soc_val, ValTint::Blue, true, dark);
+                }
                 self.draw_row(ctx, x1, mid_w, cy + ch - 43.0, "Remaining charge:", &charge, ValTint::Normal, true, dark);
                 self.draw_row(ctx, x1, mid_w, cy + ch - 63.0, rem_k, &rem_v, ValTint::Normal, true, dark);
                 self.draw_row(ctx, x1, mid_w, cy + ch - 83.0, src_k, &src_v, ValTint::Normal, false, dark);
 
                 // Right zone: full-width green BATTERY (Last 12 hours) graph
                 self.draw_zone_header(ctx, x2, side_w, card, "BATTERY (Last 12 hours)", dark);
-                draw_graph(
+                draw_graph_with_phase(
                     ctx,
                     CGRect::new(
                         CGPoint::new(x2 + 1.0, cy + 1.0),
@@ -554,6 +573,7 @@ impl BottomFooterView {
                         b: 0.36,
                     },
                     false,
+                    smooth_phase,
                 );
             }
             TabKind::Disk => {
@@ -608,7 +628,7 @@ impl BottomFooterView {
                 self.draw_row(ctx, cx, side_w, cy + ch - 63.0, "Reads in/sec:", &ris, io_in_tint, true, dark);
                 self.draw_row(ctx, cx, side_w, cy + ch - 83.0, "Writes out/sec:", &wos, io_out_tint, false, dark);
 
-                draw_graph(
+                draw_graph_with_phase(
                     ctx,
                     CGRect::new(
                         CGPoint::new(x1 + 1.0, cy + 1.0),
@@ -620,6 +640,7 @@ impl BottomFooterView {
                         b_rgb: (1.0, 0.255, 0.271),
                     },
                     false,
+                    smooth_phase,
                 );
 
                 self.draw_row(ctx, x2, side_w, cy + ch - 23.0, "Data read:", &dr, ValTint::Normal, true, dark);
@@ -678,7 +699,7 @@ impl BottomFooterView {
                 self.draw_row(ctx, cx, side_w, cy + ch - 63.0, "Packets in/sec:", &pis, pkt_in_tint, true, dark);
                 self.draw_row(ctx, cx, side_w, cy + ch - 83.0, "Packets out/sec:", &pos, pkt_out_tint, false, dark);
 
-                draw_graph(
+                draw_graph_with_phase(
                     ctx,
                     CGRect::new(
                         CGPoint::new(x1 + 1.0, cy + 1.0),
@@ -690,6 +711,7 @@ impl BottomFooterView {
                         b_rgb: (1.0, 0.255, 0.271),
                     },
                     false,
+                    smooth_phase,
                 );
 
                 self.draw_row(ctx, x2, side_w, cy + ch - 23.0, "Data received:", &rcvd, ValTint::Normal, true, dark);
@@ -712,6 +734,7 @@ impl BottomPanel {
         let h = 117.0;
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(width, h));
         let root = BottomFooterView::new(mtm, frame, initial_tab);
+        crate::ui::optimize_non_hdr_layer(&root);
         root.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMaxYMargin,
         );
@@ -792,6 +815,7 @@ impl BottomPanel {
         let tab = {
             let mut st = self.root.ivars().state.borrow_mut();
             st.snap = Some(Arc::clone(snap));
+            st.smooth_phase = 0.0;
             st.tab
         };
         let b = self.root.bounds();
@@ -803,6 +827,27 @@ impl BottomPanel {
         let card_x = ((b.size.width - card_w) * 0.5).floor();
         let card_h = (b.size.height - 27.0).clamp(60.0, 90.0);
         // Only invalidate the centered card rect (never the static outer margins or top hairline).
+        self.root.setNeedsDisplayInRect(CGRect::new(
+            CGPoint::new(card_x, 14.0),
+            CGSize::new(card_w, card_h),
+        ));
+    }
+
+    /// Updates ProMotion 120 Hz sub-interval smooth scroll phase and dirties ONLY the card rect.
+    pub fn set_smooth_phase(&self, phase: f64) {
+        let tab = {
+            let mut st = self.root.ivars().state.borrow_mut();
+            st.smooth_phase = phase.clamp(0.0, 1.0);
+            st.tab
+        };
+        let b = self.root.bounds();
+        let target_w = match tab {
+            TabKind::Disk | TabKind::Network => 590.0,
+            _ => 580.0,
+        };
+        let card_w = (b.size.width - 28.0).clamp(360.0, target_w);
+        let card_x = ((b.size.width - card_w) * 0.5).floor();
+        let card_h = (b.size.height - 27.0).clamp(60.0, 90.0);
         self.root.setNeedsDisplayInRect(CGRect::new(
             CGPoint::new(card_x, 14.0),
             CGSize::new(card_w, card_h),

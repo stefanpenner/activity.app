@@ -46,6 +46,8 @@ int main(void) {
     O(struct rusage_info_v6, ri_diskio_byteswritten);
     O(struct rusage_info_v6, ri_logical_writes);
     O(struct rusage_info_v6, ri_lifetime_max_phys_footprint);
+    O(struct rusage_info_v6, ri_instructions);
+    O(struct rusage_info_v6, ri_cycles);
     O(struct rusage_info_v6, ri_user_ptime);
     O(struct rusage_info_v6, ri_system_ptime);
     O(struct rusage_info_v6, ri_energy_nj);
@@ -242,6 +244,8 @@ int main(void) {
     check_off("struct rusage_info_v6.ri_diskio_byteswritten", offset_of!(RusageInfoV6, ri_diskio_byteswritten));
     check_off("struct rusage_info_v6.ri_logical_writes", offset_of!(RusageInfoV6, ri_logical_writes));
     check_off("struct rusage_info_v6.ri_lifetime_max_phys_footprint", offset_of!(RusageInfoV6, ri_lifetime_max_phys_footprint));
+    check_off("struct rusage_info_v6.ri_instructions", offset_of!(RusageInfoV6, ri_instructions));
+    check_off("struct rusage_info_v6.ri_cycles", offset_of!(RusageInfoV6, ri_cycles));
     check_off("struct rusage_info_v6.ri_user_ptime", offset_of!(RusageInfoV6, ri_user_ptime));
     check_off("struct rusage_info_v6.ri_system_ptime", offset_of!(RusageInfoV6, ri_system_ptime));
     check_off("struct rusage_info_v6.ri_energy_nj", offset_of!(RusageInfoV6, ri_energy_nj));

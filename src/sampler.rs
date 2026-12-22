@@ -1,6 +1,9 @@
 //! Dedicated background telemetry sampler thread with:
 //! - Owned `Arc<MainCallbackGate>` GCD main-queue notifications (zero dangling pointers)
-//! - Line-1 Pre-Warm (`t=0` baseline + `t=110ms` fast burst)
+//! - Line-1 Pre-Warm (`t=0` baseline + `t=60ms` fast burst at `QOS_CLASS_USER_INTERACTIVE`)
+//! - Apple Silicon E-core steady-state QoS (`QOS_CLASS_UTILITY`, dropping to `QOS_CLASS_BACKGROUND`
+//!   in macOS Low Power Mode)
+//! - Kernel-coalesced GCD timer wakeups (`DISPATCH_SOURCE_TYPE_TIMER` with 10% leeway)
 //! - Demand-driven `SampleMask`
 //! - Occluded/hidden idle sleep (`0.00% CPU` when hidden/minimized with no Dock/monitors)
 //! - Coalesced latest-snapshot mailbox.
@@ -16,9 +19,119 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+const QOS_CLASS_UTILITY: u32 = 0x11;
+const QOS_CLASS_BACKGROUND: u32 = 0x09;
+
 unsafe extern "C" {
     static _dispatch_main_q: c_void;
+    static _dispatch_source_type_timer: c_void;
     fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_get_global_queue(identifier: libc::c_long, flags: libc::c_ulong) -> *mut c_void;
+    fn dispatch_source_create(
+        type_: *const c_void,
+        handle: usize,
+        mask: usize,
+        queue: *mut c_void,
+    ) -> *mut c_void;
+    fn dispatch_source_set_timer(
+        source: *mut c_void,
+        start: u64,
+        interval: u64,
+        leeway: u64,
+    );
+    fn dispatch_source_set_event_handler_f(
+        source: *mut c_void,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_source_set_cancel_handler_f(
+        source: *mut c_void,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
+    fn dispatch_resume(object: *mut c_void);
+    fn dispatch_source_cancel(source: *mut c_void);
+    fn dispatch_release(object: *mut c_void);
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: libc::c_int) -> libc::c_int;
+}
+
+const DISPATCH_TIME_NOW: u64 = 0;
+
+/// Kernel-coalesced one-shot GCD timer with leeway that wakes `ctrl` condvar so XNU
+/// aligns idle sampler wakeups with other OS timers for deeper SoC package idle.
+/// Context lifetime is strictly tied to `dispatch_source_set_cancel_handler_f` so an
+/// in-flight callback can never race with `Drop`.
+struct CoalescedTimer {
+    source: *mut c_void,
+}
+
+impl CoalescedTimer {
+    fn new(ctrl: Arc<(Mutex<ControlState>, Condvar)>) -> Self {
+        extern "C" fn on_timer_fire(ctx: *mut c_void) {
+            if ctx.is_null() {
+                return;
+            }
+            let pair = unsafe { &*(ctx as *const (Mutex<ControlState>, Condvar)) };
+            if let Ok(mut g) = pair.0.lock() {
+                g.timer_fired = true;
+            }
+            pair.1.notify_one();
+        }
+        extern "C" fn on_timer_cancel(ctx: *mut c_void) {
+            if !ctx.is_null() {
+                unsafe {
+                    drop(Arc::from_raw(ctx as *const (Mutex<ControlState>, Condvar)));
+                }
+            }
+        }
+
+        // Dispatch timer callback on the global UTILITY queue (E-core aligned).
+        let queue = unsafe { dispatch_get_global_queue(QOS_CLASS_UTILITY as libc::c_long, 0) };
+        let source = unsafe {
+            dispatch_source_create(
+                &_dispatch_source_type_timer as *const c_void,
+                0,
+                0,
+                queue,
+            )
+        };
+        let raw_ptr = Arc::into_raw(ctrl) as *mut c_void;
+        unsafe {
+            dispatch_set_context(source, raw_ptr);
+            dispatch_source_set_event_handler_f(source, on_timer_fire);
+            dispatch_source_set_cancel_handler_f(source, on_timer_cancel);
+            // Start disarmed (far future) until `arm()` is called.
+            dispatch_source_set_timer(source, u64::MAX, u64::MAX, 0);
+            dispatch_resume(source);
+        }
+        Self { source }
+    }
+
+    fn arm(&self, dur: Duration) {
+        let ns = dur.as_nanos().min(i64::MAX as u128) as i64;
+        // 10% coalescing leeway (capped to 500ms) lets XNU group wakeups into C-state windows.
+        let leeway = ((ns as u64) / 10).clamp(15_000_000, 500_000_000);
+        let when = unsafe { dispatch_time(DISPATCH_TIME_NOW, ns) };
+        unsafe {
+            dispatch_source_set_timer(self.source, when, u64::MAX, leeway);
+        }
+    }
+
+    fn disarm(&self) {
+        unsafe {
+            dispatch_source_set_timer(self.source, u64::MAX, u64::MAX, 0);
+        }
+    }
+}
+
+impl Drop for CoalescedTimer {
+    fn drop(&mut self) {
+        unsafe {
+            dispatch_source_cancel(self.source);
+            dispatch_release(self.source);
+        }
+    }
 }
 
 /// Owned main-thread callback registration passed across `dispatch_async_f`.
@@ -83,6 +196,8 @@ struct ControlState {
     interval: UpdateInterval,
     paused: bool,
     occluded_sleep: bool,
+    low_power_mode: bool,
+    timer_fired: bool,
     mask: SampleMask,
     refresh_seq: u64,
     clear_cpu_history: bool,
@@ -108,6 +223,8 @@ impl SamplerHandle {
                 interval: initial_interval,
                 paused: false,
                 occluded_sleep: false,
+                low_power_mode: false,
+                timer_fired: false,
                 mask: initial_mask,
                 refresh_seq: 0,
                 clear_cpu_history: false,
@@ -130,6 +247,11 @@ impl SamplerHandle {
         let thread = thread::Builder::new()
             .name("activity-sampler".into())
             .spawn(move || {
+                // Keep initial startup burst at USER_INTERACTIVE (P-cores) for fastest Frame 1!
+                unsafe {
+                    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                }
+
                 let mut collector = TelemetryCollector::new();
                 if initial_mask.need_network {
                     collector.enable_per_proc_network();
@@ -156,7 +278,7 @@ impl SamplerHandle {
                         g = g2;
                     }
                 }
-                let (shutdown, w_pids, a_names, mask, do_net) = {
+                let (shutdown, w_pids, a_names, mask, do_net, lpm) = {
                     let g = ctrl_bg.0.lock().unwrap();
                     (
                         g.shutdown,
@@ -164,6 +286,7 @@ impl SamplerHandle {
                         g.app_names.clone(),
                         g.mask,
                         g.enable_netstats,
+                        g.low_power_mode,
                     )
                 };
                 if shutdown {
@@ -175,30 +298,67 @@ impl SamplerHandle {
                 let s1 = Arc::new(collector.sample_with_mask(&w_pids, &a_names, mask));
                 publish(&latest_bg, &cb_bg, &wakeup_bg, s1);
 
+                // Drop steady-state sampling to Apple Silicon E-cores (UTILITY / BACKGROUND)!
+                let mut cur_qos = if lpm {
+                    QOS_CLASS_BACKGROUND
+                } else {
+                    QOS_CLASS_UTILITY
+                };
+                unsafe {
+                    pthread_set_qos_class_self_np(cur_qos, 0);
+                }
+
+                // Coalesced GCD timer (10% leeway) keeps SoC in deep package idle between ticks.
+                let timer = CoalescedTimer::new(Arc::clone(&ctrl_bg));
+
                 let mut last_seq = 0u64;
                 loop {
-                    let (paused, do_clear, do_net, mask, w_pids, a_names) = {
+                    let (paused, do_clear, do_net, mask, w_pids, a_names, want_lpm) = {
                         let (lock, cvar) = &*ctrl_bg;
                         let mut g = lock.lock().unwrap();
                         if g.shutdown {
                             break;
                         }
                         while g.occluded_sleep && !g.shutdown && g.refresh_seq == last_seq {
+                            timer.disarm();
                             g = cvar.wait(g).unwrap();
                         }
                         if g.shutdown {
                             break;
                         }
-                        let wait_dur = Duration::from_millis(g.interval.millis());
                         if g.refresh_seq == last_seq {
-                            let (g2, _) = cvar.wait_timeout(g, wait_dur).unwrap();
-                            g = g2;
-                        }
-                        if g.shutdown {
-                            break;
-                        }
-                        if g.occluded_sleep && g.refresh_seq == last_seq {
-                            continue;
+                            g.timer_fired = false;
+                            let base_ms = g.interval.millis();
+                            let eff_ms = if g.low_power_mode && base_ms < 2000 {
+                                2000
+                            } else {
+                                base_ms
+                            };
+                            let target_interval = g.interval;
+                            let target_lpm = g.low_power_mode;
+                            timer.arm(Duration::from_millis(eff_ms));
+                            while !g.shutdown
+                                && !g.timer_fired
+                                && g.refresh_seq == last_seq
+                                && !g.occluded_sleep
+                                && g.interval == target_interval
+                                && g.low_power_mode == target_lpm
+                            {
+                                g = cvar.wait(g).unwrap();
+                            }
+                            timer.disarm();
+                            if g.shutdown {
+                                break;
+                            }
+                            if g.occluded_sleep && g.refresh_seq == last_seq {
+                                continue;
+                            }
+                            if (g.interval != target_interval || g.low_power_mode != target_lpm)
+                                && !g.timer_fired
+                                && g.refresh_seq == last_seq
+                            {
+                                continue;
+                            }
                         }
                         let seq_changed = g.refresh_seq != last_seq;
                         last_seq = g.refresh_seq;
@@ -212,8 +372,20 @@ impl SamplerHandle {
                             g.mask,
                             g.windowed_pids.clone(),
                             g.app_names.clone(),
+                            g.low_power_mode,
                         )
                     };
+                    let want_qos = if want_lpm {
+                        QOS_CLASS_BACKGROUND
+                    } else {
+                        QOS_CLASS_UTILITY
+                    };
+                    if want_qos != cur_qos {
+                        cur_qos = want_qos;
+                        unsafe {
+                            pthread_set_qos_class_self_np(cur_qos, 0);
+                        }
+                    }
                     if do_clear {
                         collector.clear_cpu_history();
                     }
@@ -260,6 +432,16 @@ impl SamplerHandle {
         if let Ok(mut g) = lock.lock() {
             g.interval = interval;
             cvar.notify_one();
+        }
+    }
+
+    pub fn set_low_power_mode(&self, enabled: bool) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            if g.low_power_mode != enabled {
+                g.low_power_mode = enabled;
+                cvar.notify_one();
+            }
         }
     }
 

@@ -15,6 +15,7 @@ use crate::model::{
     ProcessObservation, ProcessSnapshot, SystemEnergyStats, SystemSnapshot, HISTORY_LEN,
 };
 use crate::sys::adapters::gpu::GpuAdapter;
+use crate::sys::adapters::ioreport::IOReportAdapter;
 use crate::sys::adapters::netstats::NetStatsAdapter;
 use crate::sys::cpu::{detect_topology, CpuCollector};
 use crate::sys::disk::DiskCollector;
@@ -112,6 +113,7 @@ pub struct TelemetryCollector {
     network: NetworkCollector,
     energy: EnergyCollector,
     gpu: GpuAdapter,
+    ioreport: Option<IOReportAdapter>,
     netstats: NetStatsAdapter,
     processes: ProcessCollector,
 
@@ -162,6 +164,7 @@ impl TelemetryCollector {
             network: NetworkCollector::new(),
             energy: EnergyCollector::new(),
             gpu: GpuAdapter::new(),
+            ioreport: None,
             netstats: NetStatsAdapter::new(),
             processes,
             topology,
@@ -315,6 +318,16 @@ impl TelemetryCollector {
             c.total_energy_impact = total_energy_impact;
             c
         };
+        let soc_stats = if mask.need_power {
+            let ior = self.ioreport.get_or_insert_with(IOReportAdapter::new);
+            if ior.is_supported() {
+                ior.sample(now_abs)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let energy_us = te.elapsed().as_micros() as u64;
 
         self.hist_cpu_total.push(CoreLoadSample {
@@ -406,6 +419,7 @@ impl TelemetryCollector {
             network: net_stats,
             gpu: gpu_stats,
             energy: energy_stats,
+            soc: soc_stats,
             processes: proc_obs,
             history,
         }

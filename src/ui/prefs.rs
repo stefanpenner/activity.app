@@ -128,6 +128,36 @@ impl Prefs {
         d.setBool_forKey(val, &k);
     }
 
+    pub fn load_smooth_graphs() -> bool {
+        let d = Self::defaults();
+        let k = NSString::from_str("ActivityRS.SmoothGraphs120Hz");
+        d.boolForKey(&k)
+    }
+
+    pub fn save_smooth_graphs(val: bool) {
+        if !Self::persist_enabled() {
+            return;
+        }
+        let d = Self::defaults();
+        let k = NSString::from_str("ActivityRS.SmoothGraphs120Hz");
+        d.setBool_forKey(val, &k);
+    }
+
+    pub fn load_menubar_meter() -> bool {
+        let d = Self::defaults();
+        let k = NSString::from_str("ActivityRS.MenuBarMeter");
+        d.boolForKey(&k)
+    }
+
+    pub fn save_menubar_meter(val: bool) {
+        if !Self::persist_enabled() {
+            return;
+        }
+        let d = Self::defaults();
+        let k = NSString::from_str("ActivityRS.MenuBarMeter");
+        d.setBool_forKey(val, &k);
+    }
+
     pub fn load_columns(tab: TabKind) -> Vec<ColumnId> {
         let d = Self::defaults();
         let k = NSString::from_str(&format!("ActivityRS.Columns.{}", tab as usize));

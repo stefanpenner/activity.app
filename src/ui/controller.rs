@@ -17,6 +17,7 @@ use crate::ui::actions::{
 };
 use crate::ui::bottom_panel::BottomPanel;
 use crate::ui::inspector_window::InspectorWindow;
+use crate::ui::menubar::MenuBarMeter;
 use crate::ui::monitors::AuxiliaryMonitors;
 use crate::ui::prefs::Prefs;
 use crate::ui::process_table::ProcessTable;
@@ -33,16 +34,36 @@ use objc2_app_kit::{
     NSTitlebarSeparatorStyle, NSToolbar, NSToolbarDelegate, NSToolbarItem, NSView, NSWindow,
     NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
     NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSScrollViewDidEndLiveScrollNotification, NSScrollViewWillStartLiveScrollNotification,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSString,
+    MainThreadMarker, NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
+    NSProcessInfo, NSProcessInfoPowerStateDidChangeNotification,
+    NSProcessInfoThermalState, NSProcessInfoThermalStateDidChangeNotification, NSRunLoop,
+    NSRunLoopCommonModes, NSString,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CAFrameRateRange {
+    minimum: f32,
+    maximum: f32,
+    preferred: f32,
+}
+
+unsafe impl objc2::encode::Encode for CAFrameRateRange {
+    const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
+        "CAFrameRateRange",
+        &[f32::ENCODING, f32::ENCODING, f32::ENCODING],
+    );
+}
 
 const TB_STOP: &str = "ActivityStop";
 const TB_INSPECT: &str = "ActivityInspect";
@@ -84,6 +105,12 @@ struct ControllerState {
     paused: bool,
     pause_freeze_token: Option<FreezeToken>,
     keep_cpu_on_top: bool,
+    smooth_graphs: bool,
+    menubar_meter_enabled: bool,
+    display_link: Option<Retained<AnyObject>>,
+    last_snap_time: Instant,
+    in_live_scroll: bool,
+    deferred_scroll_snap: Option<Arc<SystemSnapshot>>,
     app_hidden: bool,
     main_occluded: bool,
     always_sample: bool,
@@ -93,6 +120,7 @@ struct ControllerState {
 pub struct AppControllerIvars {
     state: RefCell<ControllerState>,
     monitors: RefCell<Option<AuxiliaryMonitors>>,
+    menubar: RefCell<MenuBarMeter>,
     inspectors: RefCell<HashMap<isize, Rc<RefCell<InspectorWindow>>>>,
     sample_windows: RefCell<Vec<Rc<SampleViewerWindow>>>,
 }
@@ -138,17 +166,26 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _note: &NSNotification) {
             let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
+            let def_nc = NSNotificationCenter::defaultCenter();
             unsafe {
                 ws_nc.removeObserver(self);
+                def_nc.removeObserver(self);
             }
-            let (win, table) = {
+            self.ivars().menubar.borrow_mut().disable();
+            let (win, table, dl) = {
                 let mut st = self.ivars().state.borrow_mut();
                 if let Some(gate) = st.callback_gate.take() {
                     gate.invalidate();
                 }
                 st.sampler.take();
-                (st.window.clone(), st.table.clone())
+                st.deferred_scroll_snap = None;
+                (st.window.clone(), st.table.clone(), st.display_link.take())
             };
+            if let Some(link) = dl {
+                unsafe {
+                    let _: () = msg_send![&*link, invalidate];
+                }
+            }
             if let Some(t) = table {
                 t.detach_delegates();
             }
@@ -542,6 +579,87 @@ define_class!(
             self.update_window_subtitle();
         }
 
+        #[unsafe(method(menuToggleSmoothGraphs:))]
+        fn action_toggle_smooth_graphs(&self, _sender: Option<&AnyObject>) {
+            let enabled = {
+                let mut st = self.ivars().state.borrow_mut();
+                st.smooth_graphs = !st.smooth_graphs;
+                st.smooth_graphs
+            };
+            Prefs::save_smooth_graphs(enabled);
+            if !enabled {
+                if let Some(b) = self.ivars().state.borrow().bottom.clone() {
+                    b.set_smooth_phase(0.0);
+                }
+            }
+            self.sync_display_link();
+        }
+
+        #[unsafe(method(menuToggleMenuBarMeter:))]
+        fn action_toggle_menubar_meter(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let owner: &AnyObject = self.as_ref();
+            let (enabled, snap) = {
+                let mut st = self.ivars().state.borrow_mut();
+                st.menubar_meter_enabled = !st.menubar_meter_enabled;
+                (st.menubar_meter_enabled, st.latest_snap.clone())
+            };
+            Prefs::save_menubar_meter(enabled);
+            {
+                let mut mb = self.ivars().menubar.borrow_mut();
+                mb.set_enabled(mtm, enabled, owner);
+                if enabled {
+                    if let Some(ref s) = snap {
+                        mb.update(mtm, s);
+                    }
+                }
+            }
+            self.sync_idle_and_mask();
+        }
+
+        #[unsafe(method(displayLinkTick:))]
+        fn on_display_link_tick(&self, _sender: &AnyObject) {
+            let (phase, bottom) = {
+                let st = self.ivars().state.borrow();
+                if !st.smooth_graphs || st.paused || st.app_hidden || st.main_occluded {
+                    return;
+                }
+                let iv_s = (st.interval.millis() as f64) * 1e-3;
+                let p = (st.last_snap_time.elapsed().as_secs_f64() / iv_s.max(0.25)).clamp(0.0, 0.99);
+                (p, st.bottom.clone())
+            };
+            if let Some(b) = bottom {
+                b.set_smooth_phase(phase);
+            }
+        }
+
+        #[unsafe(method(scrollWillStartLiveScroll:))]
+        fn on_scroll_will_start(&self, _note: &NSNotification) {
+            self.ivars().state.borrow_mut().in_live_scroll = true;
+        }
+
+        #[unsafe(method(scrollDidEndLiveScroll:))]
+        fn on_scroll_did_end(&self, _note: &NSNotification) {
+            let mtm = MainThreadMarker::from(self);
+            let deferred = {
+                let mut st = self.ivars().state.borrow_mut();
+                st.in_live_scroll = false;
+                st.deferred_scroll_snap.take()
+            };
+            if let Some(snap) = deferred {
+                self.apply_snapshot_to_ui(mtm, &snap);
+            }
+        }
+
+        #[unsafe(method(systemPowerOrThermalChanged:))]
+        fn on_system_power_or_thermal_changed(&self, _note: &NSNotification) {
+            let lpm = NSProcessInfo::processInfo().isLowPowerModeEnabled();
+            if let Some(ref s) = self.ivars().state.borrow().sampler {
+                s.set_low_power_mode(lpm);
+            }
+            self.update_window_subtitle();
+        }
+
         #[unsafe(method(menuFilterMode:))]
         fn action_filter_mode(&self, sender: &NSMenuItem) {
             let mtm = MainThreadMarker::from(self);
@@ -630,6 +748,7 @@ define_class!(
                     t.unfreeze(tok);
                 }
             }
+            self.sync_display_link();
             self.update_window_subtitle();
         }
 
@@ -984,6 +1103,8 @@ impl AppController {
         let filter_mode = Prefs::load_filter_mode();
         let dock_mode = Prefs::load_dock_mode();
         let keep_cpu_on_top = Prefs::load_keep_cpu_on_top();
+        let smooth_graphs = Prefs::load_smooth_graphs();
+        let menubar_meter_enabled = Prefs::load_menubar_meter();
         let sampler = startup.prewarmed_sampler.take();
 
         let this = mtm.alloc::<Self>().set_ivars(AppControllerIvars {
@@ -1008,12 +1129,19 @@ impl AppController {
                 paused: false,
                 pause_freeze_token: None,
                 keep_cpu_on_top,
+                smooth_graphs,
+                menubar_meter_enabled,
+                display_link: None,
+                last_snap_time: Instant::now(),
+                in_live_scroll: false,
+                deferred_scroll_snap: None,
                 app_hidden: false,
                 main_occluded: false,
                 always_sample: startup.always_sample,
                 headless_fuzz: false,
             }),
             monitors: RefCell::new(Some(AuxiliaryMonitors::new(keep_cpu_on_top))),
+            menubar: RefCell::new(MenuBarMeter::new()),
             inspectors: RefCell::new(HashMap::new()),
             sample_windows: RefCell::new(Vec::new()),
         });
@@ -1216,7 +1344,64 @@ impl AppController {
     /// without blocking on `runningApplications()` IPC or menu item construction.
     fn finish_post_launch_setup(&self, mtm: MainThreadMarker) {
         self.build_main_menu(mtm);
+
+        // Sync Apple Silicon Low Power Mode + Thermal State & register OS observers.
+        let lpm = NSProcessInfo::processInfo().isLowPowerModeEnabled();
+        let (headless, menubar_on, scroll_opt, snap_opt) = {
+            let st = self.ivars().state.borrow();
+            if let Some(ref s) = st.sampler {
+                s.set_low_power_mode(lpm);
+            }
+            (
+                st.headless_fuzz,
+                st.menubar_meter_enabled,
+                st.table.as_ref().map(|t| t.scroll.clone()),
+                st.latest_snap.clone(),
+            )
+        };
+        if !headless && menubar_on {
+            let owner: &AnyObject = self.as_ref();
+            let mut mb = self.ivars().menubar.borrow_mut();
+            mb.set_enabled(mtm, true, owner);
+            if let Some(ref s) = snap_opt {
+                mb.update(mtm, s);
+            }
+        }
+
+        let def_nc = NSNotificationCenter::defaultCenter();
+        unsafe {
+            def_nc.addObserver_selector_name_object(
+                self,
+                sel!(systemPowerOrThermalChanged:),
+                Some(NSProcessInfoThermalStateDidChangeNotification),
+                None,
+            );
+            def_nc.addObserver_selector_name_object(
+                self,
+                sel!(systemPowerOrThermalChanged:),
+                Some(NSProcessInfoPowerStateDidChangeNotification),
+                None,
+            );
+            if let Some(ref scroll) = scroll_opt {
+                let scroll_obj: &AnyObject = scroll.as_ref();
+                def_nc.addObserver_selector_name_object(
+                    self,
+                    sel!(scrollWillStartLiveScroll:),
+                    Some(NSScrollViewWillStartLiveScrollNotification),
+                    Some(scroll_obj),
+                );
+                def_nc.addObserver_selector_name_object(
+                    self,
+                    sel!(scrollDidEndLiveScroll:),
+                    Some(NSScrollViewDidEndLiveScrollNotification),
+                    Some(scroll_obj),
+                );
+            }
+        }
+
         self.sync_idle_and_mask();
+        self.sync_display_link();
+        self.update_window_subtitle();
 
         let (wpids, anames) = collect_workspace_apps();
         if let Some(ref s) = self.ivars().state.borrow().sampler {
@@ -1429,6 +1614,9 @@ impl AppController {
         view_menu.addItem(&dock_item);
 
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        mk_item(&view_menu, "Smooth 120Hz Graphs", sel!(menuToggleSmoothGraphs:), "", None, 2003, Some(owner));
+        mk_item(&view_menu, "Menu Bar Meter", sel!(menuToggleMenuBarMeter:), "", None, 2004, Some(owner));
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
         mk_item(&view_menu, "Show Deltas for Process", sel!(menuToggleDeltas:), "", None, 2002, Some(owner));
         mk_item(&view_menu, "Inspect Process", sel!(toolbarInspect:), "i", None, 0, Some(owner));
         mk_item(
@@ -1571,7 +1759,7 @@ impl AppController {
     fn sync_dynamic_menu(&self, mtm: MainThreadMarker, menu: &NSMenu) {
         let title = menu.title().to_string();
         let owner: &AnyObject = self.as_ref();
-        let (filter_tag, active_tab, interval_ms, dock_tag, paused, deltas, keep_top, active_cols) = {
+        let (filter_tag, active_tab, interval_ms, dock_tag, paused, deltas, smooth, mb_on, keep_top, active_cols) = {
             let st = self.ivars().state.borrow();
             let ft = match st.filter_mode {
                 FilterMode::AllProcesses => 0,
@@ -1595,6 +1783,8 @@ impl AppController {
                 st.dock_mode as isize,
                 st.paused,
                 deltas,
+                st.smooth_graphs,
+                st.menubar_meter_enabled,
                 st.keep_cpu_on_top,
                 cols,
             )
@@ -1611,6 +1801,10 @@ impl AppController {
                             mi.setState(if paused { 1 } else { 0 });
                         } else if tag == 2002 {
                             mi.setState(if deltas { 1 } else { 0 });
+                        } else if tag == 2003 {
+                            mi.setState(if smooth { 1 } else { 0 });
+                        } else if tag == 2004 {
+                            mi.setState(if mb_on { 1 } else { 0 });
                         }
                     }
                 }
@@ -1686,6 +1880,7 @@ impl AppController {
             .with_monitors(|mon| (mon.has_visible_monitor(), mon.is_gpu_history_visible()))
             .unwrap_or((false, false));
 
+        let menubar_on = self.ivars().menubar.borrow().is_enabled();
         let (dock_mode, should_sleep, table) = {
             let st = self.ivars().state.borrow();
             if st.sampler.is_none() {
@@ -1695,6 +1890,7 @@ impl AppController {
             let sleep = !st.always_sample
                 && (st.app_hidden || st.main_occluded)
                 && !live_dock
+                && !menubar_on
                 && !has_inspector
                 && !has_monitor;
             (st.dock_mode, sleep, st.table.clone())
@@ -1706,14 +1902,72 @@ impl AppController {
                 gpu_hist_open,
                 dock_mode == DockIconMode::DiskActivity,
                 dock_mode == DockIconMode::NetworkUsage,
+                menubar_on,
             )
         });
 
-        let st = self.ivars().state.borrow();
-        if let Some(ref sampler) = st.sampler {
-            sampler.set_occluded_sleep(should_sleep);
-            if let Some(m) = mask {
-                sampler.set_sample_mask(m);
+        {
+            let st = self.ivars().state.borrow();
+            if let Some(ref sampler) = st.sampler {
+                sampler.set_occluded_sleep(should_sleep);
+                if let Some(m) = mask {
+                    sampler.set_sample_mask(m);
+                }
+            }
+        }
+        self.sync_display_link();
+    }
+
+    /// Starts or pauses the ProMotion 120 Hz `CADisplayLink` so smooth graphs run at
+    /// adaptive 15–120 Hz ONLY when enabled + visible + unpaused, and sleep at 0 Hz otherwise.
+    fn sync_display_link(&self) {
+        let (want_active, existing_dl, bottom_opt) = {
+            let st = self.ivars().state.borrow();
+            let active = st.smooth_graphs
+                && !st.headless_fuzz
+                && !st.paused
+                && !st.app_hidden
+                && !st.main_occluded;
+            (active, st.display_link.clone(), st.bottom.clone())
+        };
+
+        if let Some(link) = existing_dl {
+            unsafe {
+                let _: () = msg_send![&*link, setPaused: !want_active];
+            }
+            return;
+        }
+        if !want_active {
+            return;
+        }
+        let Some(bottom) = bottom_opt else { return };
+        let view_obj: &AnyObject = bottom.root.as_ref();
+        let target_obj: &AnyObject = self.as_ref();
+        unsafe {
+            let dl_sel = sel!(displayLinkWithTarget:selector:);
+            let responds: bool = msg_send![view_obj, respondsToSelector: dl_sel];
+            if !responds {
+                return;
+            }
+            let link_opt: Option<Retained<AnyObject>> = msg_send![
+                view_obj,
+                displayLinkWithTarget: target_obj,
+                selector: sel!(displayLinkTick:)
+            ];
+            if let Some(link) = link_opt {
+                let range_sel = sel!(setPreferredFrameRateRange:);
+                let has_range: bool = msg_send![&*link, respondsToSelector: range_sel];
+                if has_range {
+                    let range = CAFrameRateRange {
+                        minimum: 15.0,
+                        maximum: 120.0,
+                        preferred: 60.0,
+                    };
+                    let _: () = msg_send![&*link, setPreferredFrameRateRange: range];
+                }
+                let rl = NSRunLoop::mainRunLoop();
+                let _: () = msg_send![&*link, addToRunLoop: &*rl, forMode: NSRunLoopCommonModes];
+                self.ivars().state.borrow_mut().display_link = Some(link);
             }
         }
     }
@@ -1760,6 +2014,16 @@ impl AppController {
             }
             if st.paused {
                 s.push_str(" — Paused");
+            }
+            let pi = NSProcessInfo::processInfo();
+            if pi.isLowPowerModeEnabled() {
+                s.push_str(" • Low Power");
+            }
+            match pi.thermalState() {
+                NSProcessInfoThermalState::Fair => s.push_str(" • Thermal: Fair"),
+                NSProcessInfoThermalState::Serious => s.push_str(" • Thermal: Serious"),
+                NSProcessInfoThermalState::Critical => s.push_str(" • Thermal: Critical"),
+                _ => {}
             }
             if unsafe { libc::geteuid() == 0 } {
                 s.push_str(" • Elevated");
@@ -1862,6 +2126,12 @@ impl AppController {
             let mut st = self.ivars().state.borrow_mut();
             st.latest_snap = Some(Arc::clone(&snap));
             st.snap_count = st.snap_count.wrapping_add(1);
+            st.last_snap_time = Instant::now();
+            // Zero-jank ProMotion 120 Hz scrolling: defer table updates during live momentum scroll!
+            if st.in_live_scroll {
+                st.deferred_scroll_snap = Some(Arc::clone(&snap));
+                return;
+            }
         }
         self.apply_snapshot_to_ui(mtm, &snap);
     }
@@ -1886,6 +2156,7 @@ impl AppController {
             }
         }
         self.with_monitors(|mon| mon.update(mtm, snap, dock_mode));
+        self.ivars().menubar.borrow().update(mtm, snap);
 
         // Snapshot inspector entries outside borrow before calling panel.isVisible / update.
         let insp_list: Vec<(isize, Rc<RefCell<InspectorWindow>>)> = self
@@ -2088,17 +2359,26 @@ impl AppController {
     #[cfg(feature = "ui-fuzzer")]
     pub(crate) fn fuzz_teardown(&self) {
         let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
+        let def_nc = NSNotificationCenter::defaultCenter();
         unsafe {
             ws_nc.removeObserver(self);
+            def_nc.removeObserver(self);
         }
-        let (win, table) = {
+        self.ivars().menubar.borrow_mut().disable();
+        let (win, table, dl) = {
             let mut st = self.ivars().state.borrow_mut();
             if let Some(gate) = st.callback_gate.take() {
                 gate.invalidate();
             }
             st.sampler.take();
-            (st.window.clone(), st.table.clone())
+            st.deferred_scroll_snap = None;
+            (st.window.clone(), st.table.clone(), st.display_link.take())
         };
+        if let Some(link) = dl {
+            unsafe {
+                let _: () = msg_send![&*link, invalidate];
+            }
+        }
         if let Some(t) = table {
             t.detach_delegates();
         }

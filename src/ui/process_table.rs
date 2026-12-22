@@ -569,6 +569,40 @@ impl TableState {
                     None => self.static_strings.no_value.clone(),
                 };
             }
+            // Zero-heap-alloc stack formatting for high-churn numeric columns!
+            ColumnId::CpuPct | ColumnId::GpuPct | ColumnId::PcoreCpuPct | ColumnId::EcoreCpuPct => {
+                if !self.show_deltas {
+                    let val = self.row_ref(key).and_then(|r| match col {
+                        ColumnId::CpuPct => r.cpu_pct,
+                        ColumnId::GpuPct => r.gpu_pct,
+                        ColumnId::PcoreCpuPct => r.pcore_cpu_pct,
+                        ColumnId::EcoreCpuPct => r.ecore_cpu_pct,
+                        _ => None,
+                    });
+                    return match val {
+                        None => self.static_strings.no_value.clone(),
+                        Some(v) if !v.is_finite() || v <= 0.04 => self.static_strings.zero_1.clone(),
+                        Some(v) => format_stack_f64_1(v),
+                    };
+                }
+            }
+            ColumnId::Pid | ColumnId::Ppid => {
+                if let Some(v) = self.row_ref(key).map(|r| {
+                    if col == ColumnId::Pid { r.pid } else { r.ppid }
+                }) {
+                    return format_stack_i32(v);
+                }
+                return self.static_strings.no_value.clone();
+            }
+            ColumnId::Threads => {
+                if let Some(v) = self.row_ref(key).and_then(|r| r.threads) {
+                    if v < 1000 {
+                        return format_stack_i32(v as i32);
+                    }
+                } else {
+                    return self.static_strings.no_value.clone();
+                }
+            }
             _ => {}
         }
         let text = self.format_cell_for(key, col);
@@ -590,6 +624,30 @@ fn app_bundle_path(exe_path: Option<&str>) -> Option<&str> {
     let path_key = exe_path?;
     let idx = path_key.find(".app/Contents/")?;
     Some(&path_key[..idx + 4])
+}
+
+/// Zero-heap-allocation formatter for 1-decimal percentage strings directly into `NSString`.
+#[inline]
+fn format_stack_f64_1(v: f64) -> Retained<NSString> {
+    use std::io::Write;
+    let mut buf = [0u8; 32];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "{v:.1}");
+    let len = cur.position() as usize;
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+    NSString::from_str(s)
+}
+
+/// Zero-heap-allocation formatter for small integer columns (`PID`, `PPID`, `Threads`) directly into `NSString`.
+#[inline]
+fn format_stack_i32(v: i32) -> Retained<NSString> {
+    use std::io::Write;
+    let mut buf = [0u8; 16];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "{v}");
+    let len = cur.position() as usize;
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+    NSString::from_str(s)
 }
 
 /// Fetches a native 16pt Retina app bundle icon strictly OUTSIDE any `RefCell` borrow.
@@ -1077,6 +1135,7 @@ impl ProcessTable {
         unsafe { outline.setMenu(Some(&menu)) };
 
         scroll.setDocumentView(Some(&outline));
+        crate::ui::optimize_non_hdr_layer(&outline);
 
         let table = Self {
             scroll,
@@ -1103,6 +1162,7 @@ impl ProcessTable {
         gpu_history_open: bool,
         dock_needs_disk: bool,
         dock_needs_net: bool,
+        menubar_needs_soc: bool,
     ) -> SampleMask {
         let st = self.delegate.ivars().state.borrow();
         let cols = &st.columns;
@@ -1117,7 +1177,7 @@ impl ProcessTable {
         let need_assertions = has_inspector
             || tab == TabKind::Energy
             || cols.contains(&ColumnId::PreventingSleep);
-        let need_power = tab == TabKind::Energy;
+        let need_power = tab == TabKind::Energy || menubar_needs_soc;
         let need_taskall = has_inspector
             || tab == TabKind::Cpu
             || tab == TabKind::Memory
@@ -1950,15 +2010,99 @@ impl ProcessTable {
 }
 
 /// Exact presentation fingerprint for a single visible row (every formatted column string,
-/// effective lifecycle, restricted-dim flag, and icon path). Zero approximate bucketing.
+/// effective lifecycle, restricted-dim flag, and icon path). Zero approximate bucketing and
+/// zero heap String allocations for all high-churn CPU/task columns when deltas are off.
 pub fn hash_visible_row_exact(st: &TableState, key: ProcKey, cols: &[ColumnId]) -> u64 {
     let mut h = DefaultHasher::new();
-    st.effective_lifecycle(key).hash(&mut h);
-    if let Some(row) = st.row_ref(key) {
-        row.is_privileged_restricted.hash(&mut h);
-        row.exe_path.as_deref().hash(&mut h);
-    }
+    let lc = st.effective_lifecycle(key);
+    lc.hash(&mut h);
+    let Some(row) = st.row_ref(key) else {
+        0u8.hash(&mut h);
+        return h.finish();
+    };
+    row.is_privileged_restricted.hash(&mut h);
+    row.exe_path.as_deref().hash(&mut h);
+    let deltas = st.show_deltas;
     for &col in cols {
+        if !deltas {
+            match col {
+                ColumnId::ProcessName => {
+                    row.name.as_ref().hash(&mut h);
+                    continue;
+                }
+                ColumnId::User => {
+                    row.user.as_ref().hash(&mut h);
+                    continue;
+                }
+                ColumnId::Kind => {
+                    (row.kind as u8).hash(&mut h);
+                    continue;
+                }
+                ColumnId::Pid => {
+                    row.pid.hash(&mut h);
+                    continue;
+                }
+                ColumnId::Ppid => {
+                    row.ppid.hash(&mut h);
+                    continue;
+                }
+                ColumnId::Threads => {
+                    row.threads.hash(&mut h);
+                    continue;
+                }
+                ColumnId::OpenFiles => {
+                    row.open_files.hash(&mut h);
+                    continue;
+                }
+                ColumnId::PreventingSleep => {
+                    row.preventing_sleep.hash(&mut h);
+                    continue;
+                }
+                ColumnId::AppNap => {
+                    row.app_nap.hash(&mut h);
+                    continue;
+                }
+                ColumnId::CpuPct | ColumnId::GpuPct | ColumnId::PcoreCpuPct | ColumnId::EcoreCpuPct => {
+                    let v = match col {
+                        ColumnId::CpuPct => row.cpu_pct,
+                        ColumnId::GpuPct => row.gpu_pct,
+                        ColumnId::PcoreCpuPct => row.pcore_cpu_pct,
+                        ColumnId::EcoreCpuPct => row.ecore_cpu_pct,
+                        _ => None,
+                    };
+                    // Matches 1-decimal `format_pct` display resolution exactly.
+                    let q: i64 = match v {
+                        Some(f) if f.is_finite() => (f.max(0.0) * 10.0).round() as i64,
+                        _ => -1,
+                    };
+                    q.hash(&mut h);
+                    continue;
+                }
+                ColumnId::Ipc => {
+                    let q: i64 = match row.ipc {
+                        Some(f) if f.is_finite() => (f.max(0.0) * 100.0).round() as i64,
+                        _ => -1,
+                    };
+                    q.hash(&mut h);
+                    continue;
+                }
+                ColumnId::IdleWakeUps => {
+                    let q: i64 = match row.idle_wakeups_per_sec {
+                        Some(f) if f.is_finite() => (f.max(0.0) * 10.0).round() as i64,
+                        _ => -1,
+                    };
+                    q.hash(&mut h);
+                    continue;
+                }
+                ColumnId::CpuTime | ColumnId::GpuTime => {
+                    // `format_cpu_time` renders down to centiseconds (10ms).
+                    let raw = if col == ColumnId::CpuTime { row.cpu_time_ns } else { row.gpu_time_ns };
+                    raw.map(|ns| ns / 10_000_000).hash(&mut h);
+                    continue;
+                }
+                _ => {}
+            }
+        }
         st.format_cell_for(key, col).hash(&mut h);
     }
     h.finish()

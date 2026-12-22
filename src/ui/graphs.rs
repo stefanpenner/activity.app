@@ -80,7 +80,9 @@ impl GraphView {
             data: RefCell::new(initial),
             recessed,
         });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        crate::ui::optimize_non_hdr_layer(&view);
+        view
     }
 
     pub fn set_data(&self, data: GraphData) {
@@ -161,6 +163,18 @@ fn draw_recessed_background(ctx: &CGContext, rect: CGRect) {
 }
 
 pub fn draw_graph(ctx: &CGContext, rect: CGRect, data: &GraphData, recessed: bool) {
+    draw_graph_with_phase(ctx, rect, data, recessed, 0.0);
+}
+
+/// Renders a chart with optional ProMotion 120 Hz sub-interval horizontal scroll phase
+/// (`phase` in `0.0..1.0`). When `phase == 0.0`, rendering is pixel-identical to stepped mode.
+pub fn draw_graph_with_phase(
+    ctx: &CGContext,
+    rect: CGRect,
+    data: &GraphData,
+    recessed: bool,
+    phase: f64,
+) {
     if recessed {
         draw_recessed_background(ctx, rect);
     }
@@ -178,22 +192,35 @@ pub fn draw_graph(ctx: &CGContext, rect: CGRect, data: &GraphData, recessed: boo
     fill_rounded_rect(ctx, plot, 2.5);
     CGContext::clip(Some(ctx));
 
+    let phase = phase.clamp(0.0, 1.0);
+    let smooth_shift = if phase > 0.0 && !matches!(data, GraphData::CoreBars { .. }) {
+        let dx = plot.size.width / (HISTORY_LEN as f64);
+        CGContext::translate_ctm(Some(ctx), -phase * dx, 0.0);
+        dx
+    } else {
+        0.0
+    };
+    let shifted_plot = CGRect::new(
+        plot.origin,
+        CGSize::new(plot.size.width + smooth_shift, plot.size.height),
+    );
+
     match data {
-        GraphData::CpuStacked(samples) => draw_cpu_stacked(ctx, plot, samples),
-        GraphData::MemoryPressure(points) => draw_memory_pressure(ctx, plot, points),
+        GraphData::CpuStacked(samples) => draw_cpu_stacked(ctx, shifted_plot, samples),
+        GraphData::MemoryPressure(points) => draw_memory_pressure(ctx, shifted_plot, points),
         GraphData::SingleArea {
             values,
             fixed_max,
             r,
             g,
             b,
-        } => draw_single_area(ctx, plot, values, *fixed_max, *r, *g, *b),
+        } => draw_single_area(ctx, shifted_plot, values, *fixed_max, *r, *g, *b),
         GraphData::DualSeries {
             points,
             a_rgb,
             b_rgb,
-        } => draw_dual_series(ctx, plot, points, *a_rgb, *b_rgb),
-        GraphData::GpuHistory(points) => draw_gpu_history(ctx, plot, points),
+        } => draw_dual_series(ctx, shifted_plot, points, *a_rgb, *b_rgb),
+        GraphData::GpuHistory(points) => draw_gpu_history(ctx, shifted_plot, points),
         GraphData::CoreBars {
             cores,
             perf_cores,
@@ -563,12 +590,18 @@ fn draw_core_bars(
         let tot_segs = (((c.system_pct + c.user_pct).clamp(0.0, 100.0) / 100.0) * (segments as f32))
             .round() as usize;
 
+        let is_perf_core = has_split && idx < perf_cores;
         for s in 0..segments {
             let y = plot.origin.y + (s as f64) * (seg_h + seg_gap);
             if s < sys_segs {
                 CGContext::set_rgb_fill_color(Some(ctx), 0.95, 0.27, 0.23, 0.95);
             } else if s < tot_segs {
-                CGContext::set_rgb_fill_color(Some(ctx), 0.20, 0.78, 0.35, 0.95);
+                if is_perf_core && !compact_dock {
+                    // Performance cores: Apple electric cyan-blue; Efficiency cores: Apple green
+                    CGContext::set_rgb_fill_color(Some(ctx), 0.22, 0.74, 0.98, 0.95);
+                } else {
+                    CGContext::set_rgb_fill_color(Some(ctx), 0.20, 0.78, 0.35, 0.95);
+                }
             } else {
                 CGContext::set_rgb_fill_color(Some(ctx), 0.45, 0.48, 0.52, 0.20);
             }

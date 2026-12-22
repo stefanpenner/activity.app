@@ -442,6 +442,8 @@ fn mk_row(pid: i32, ppid: i32, start: u64, cpu: f64, name: &str) -> ProcessRow {
         is_privileged_restricted: false,
         cpu_pct: Some(cpu),
         pcore_cpu_pct: None,
+        ecore_cpu_pct: None,
+        ipc: None,
         cpu_time_ns: Some(1_000_000),
         threads: Some(2),
         open_files: Some(16),
@@ -859,7 +861,7 @@ fn netstats_adapter_no_orphan_nettop_after_parent_sigkill() {
                 libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
             }
         }
-        let mut adapter = NetStatsAdapter::new();
+        let mut adapter = NetStatsAdapter::new_pty_nettop();
         adapter.ensure_started();
 
         // Wait until real nettop has emitted at least one complete batch.
@@ -970,6 +972,67 @@ fn netstats_adapter_no_orphan_nettop_after_parent_sigkill() {
                 "ORPHAN LEAK ({mode}): /usr/bin/nettop pid {npid} survived parent SIGKILL!"
             );
         }
+    }
+}
+
+#[test]
+fn native_nstat_adapter_zero_subprocess_live_network_stats() {
+    let mut tb_info = activity_core::tcb::ffi_guard::MachTimebaseInfo { numer: 1, denom: 1 };
+    unsafe { activity_core::tcb::ffi_guard::mach_timebase_info(&mut tb_info) };
+    let tb = CpuTimebase::new(tb_info.numer, tb_info.denom).unwrap();
+
+    let mut adapter = NetStatsAdapter::new();
+    adapter.ensure_started();
+
+    // On macOS, NetworkStatistics.framework runs completely in-process with ZERO child nettop!
+    if adapter.is_using_native_nstat() {
+        let self_pid = std::process::id().to_string();
+        let child_nettop = Command::new("/usr/bin/pgrep")
+            .args(["-P", &self_pid, "nettop"])
+            .output()
+            .expect("pgrep");
+        assert!(
+            child_nettop.stdout.is_empty(),
+            "native NetworkStatistics adapter must NOT spawn /usr/bin/nettop!"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_rows = false;
+        while Instant::now() < deadline {
+            let now = tb.ticks_to_ns_saturating(unsafe {
+                activity_core::tcb::ffi_guard::mach_absolute_time()
+            });
+            if !adapter.sample(now).is_empty() {
+                saw_rows = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_rows, "native NetworkStatistics adapter should discover active sockets");
+    }
+}
+
+#[test]
+fn apple_silicon_ioreport_unprivileged_telemetry() {
+    use activity_core::sys::adapters::ioreport::IOReportAdapter;
+    let mut tb_info = activity_core::tcb::ffi_guard::MachTimebaseInfo { numer: 1, denom: 1 };
+    unsafe { activity_core::tcb::ffi_guard::mach_timebase_info(&mut tb_info) };
+    let tb = CpuTimebase::new(tb_info.numer, tb_info.denom).unwrap();
+
+    let mut ior = IOReportAdapter::new();
+    if ior.is_supported() {
+        let now1 = tb.ticks_to_ns_saturating(unsafe {
+            activity_core::tcb::ffi_guard::mach_absolute_time()
+        });
+        let _ = ior.sample(now1);
+        std::thread::sleep(Duration::from_millis(80));
+        // Pass synthetic +500ms timestamp so test runs fast without waiting 500ms wall time.
+        let stats = ior
+            .sample(now1 + 500_000_000)
+            .expect("IOReport delta sample on Apple Silicon");
+        assert!(stats.total_watts.is_finite() && stats.total_watts >= 0.0);
+        assert!(stats.cpu_watts.is_finite() && stats.gpu_watts.is_finite());
+        assert!(stats.ane_watts.is_finite() && stats.dram_watts.is_finite());
     }
 }
 

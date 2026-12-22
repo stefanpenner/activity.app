@@ -181,6 +181,8 @@ fn make_synthetic_snapshot(
             lifecycle: ProcLifecycle::Alive,
             cpu_pct,
             pcore_cpu_pct: Some((rng.range(1000) as f64) / 10.0),
+            ecore_cpu_pct: Some((rng.range(200) as f64) / 10.0),
+            ipc: Some(2.4),
             cpu_time_ns: Some(rng.next() % 10_000_000_000_000),
             threads: Some((1 + rng.range(64)) as u32),
             open_files: Some((8 + rng.range(512)) as u32),
@@ -332,6 +334,7 @@ fn make_synthetic_snapshot(
             in_use_memory_bytes: 512 * 1024 * 1024,
             alloc_memory_bytes: 1024 * 1024 * 1024,
         },
+        soc: None,
         processes: ProcessObservation::Fresh(Arc::new(ProcessSnapshot {
             rows: Arc::from(processes),
             total_threads: (count * 5) as u64,
@@ -1458,6 +1461,8 @@ pub fn render_synthetic_demo_screenshot(out_path: &str) {
             is_windowed: s.exe.is_some(),
             cpu_pct: Some(s.cpu),
             pcore_cpu_pct: Some(s.cpu * 0.72),
+            ecore_cpu_pct: Some(s.cpu * 0.28),
+            ipc: Some(2.85),
             cpu_time_ns: Some(s.cpu_secs * 1_000_000_000 + (idx as u64 * 130_000_000)),
             threads: Some(s.threads),
             idle_wakeups_per_sec: Some(s.wkups),
@@ -1586,6 +1591,7 @@ pub fn render_synthetic_demo_screenshot(out_path: &str) {
             in_use_memory_bytes: 512 * 1024 * 1024,
             alloc_memory_bytes: 1024 * 1024 * 1024,
         },
+        soc: None,
         processes: ProcessObservation::Fresh(Arc::new(ProcessSnapshot {
             rows: Arc::from(rows),
             total_threads: 3418,

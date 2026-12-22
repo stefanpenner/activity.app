@@ -112,6 +112,8 @@ impl TabKind {
                 ColumnId::Pid,
                 ColumnId::User,
                 ColumnId::PcoreCpuPct,
+                ColumnId::EcoreCpuPct,
+                ColumnId::Ipc,
                 ColumnId::Ppid,
                 ColumnId::OpenFiles,
                 ColumnId::ContextSwitches,
@@ -241,6 +243,8 @@ pub enum ColumnId {
     Pid,
     User,
     PcoreCpuPct,
+    EcoreCpuPct,
+    Ipc,
     Ppid,
     OpenFiles,
     ContextSwitches,
@@ -282,6 +286,8 @@ impl ColumnId {
             ColumnId::Pid => "PID",
             ColumnId::User => "UID",
             ColumnId::PcoreCpuPct => "PCoreCPU",
+            ColumnId::EcoreCpuPct => "ECoreCPU",
+            ColumnId::Ipc => "IPC",
             ColumnId::Ppid => "PPID",
             ColumnId::OpenFiles => "OpenFiles",
             ColumnId::ContextSwitches => "CSW",
@@ -329,6 +335,8 @@ impl ColumnId {
             ColumnId::Pid,
             ColumnId::User,
             ColumnId::PcoreCpuPct,
+            ColumnId::EcoreCpuPct,
+            ColumnId::Ipc,
             ColumnId::Ppid,
             ColumnId::OpenFiles,
             ColumnId::ContextSwitches,
@@ -371,6 +379,8 @@ impl ColumnId {
             ColumnId::Pid => "PID",
             ColumnId::User => "User",
             ColumnId::PcoreCpuPct => "% P-Core",
+            ColumnId::EcoreCpuPct => "% E-Core",
+            ColumnId::Ipc => "IPC",
             ColumnId::Ppid => "PPID",
             ColumnId::OpenFiles => "Open Files",
             ColumnId::ContextSwitches => "Context Switches",
@@ -402,7 +412,11 @@ impl ColumnId {
     pub fn default_width(self) -> f64 {
         match self {
             ColumnId::ProcessName => 240.0,
-            ColumnId::CpuPct | ColumnId::GpuPct | ColumnId::PcoreCpuPct => 68.0,
+            ColumnId::CpuPct
+            | ColumnId::GpuPct
+            | ColumnId::PcoreCpuPct
+            | ColumnId::EcoreCpuPct
+            | ColumnId::Ipc => 68.0,
             ColumnId::CpuTime | ColumnId::GpuTime => 86.0,
             ColumnId::Threads | ColumnId::OpenFiles | ColumnId::Pid | ColumnId::Ppid => 72.0,
             ColumnId::IdleWakeUps => 92.0,
@@ -436,6 +450,8 @@ impl ColumnId {
             ColumnId::Pid => "Process ID",
             ColumnId::User => "Owner username",
             ColumnId::PcoreCpuPct => "Percentage of Performance-core CPU used",
+            ColumnId::EcoreCpuPct => "Percentage of Efficiency-core CPU used",
+            ColumnId::Ipc => "Hardware instructions retired per CPU cycle (Apple Silicon PMU)",
             ColumnId::Ppid => "Parent Process ID",
             ColumnId::OpenFiles => "Process file descriptor table size (pbi_nfiles)",
             ColumnId::ContextSwitches => "Total context switches",
@@ -513,6 +529,8 @@ pub struct ProcessRow {
     // CPU & Task (None when EPERM / unavailable -> renders "--")
     pub cpu_pct: Option<f64>,
     pub pcore_cpu_pct: Option<f64>,
+    pub ecore_cpu_pct: Option<f64>,
+    pub ipc: Option<f64>,
     pub cpu_time_ns: Option<u64>,
     pub threads: Option<u32>,
     pub open_files: Option<u32>,
@@ -586,6 +604,8 @@ impl ProcessRow {
             ColumnId::Pid => self.pid as f64,
             ColumnId::Ppid => self.ppid as f64,
             ColumnId::PcoreCpuPct => q1(self.pcore_cpu_pct),
+            ColumnId::EcoreCpuPct => q1(self.ecore_cpu_pct),
+            ColumnId::Ipc => self.ipc.map(|v| (v * 100.0).round() / 100.0).unwrap_or(-1.0),
             ColumnId::OpenFiles => self.open_files.map(|v| v as f64).unwrap_or(-1.0),
             ColumnId::ContextSwitches => self.context_switches.map(|v| v as f64).unwrap_or(-1.0),
             ColumnId::Faults => self.faults.map(|v| v as f64).unwrap_or(-1.0),
@@ -651,6 +671,14 @@ impl ProcessRow {
             ColumnId::PcoreCpuPct => self
                 .pcore_cpu_pct
                 .map(format_pct)
+                .unwrap_or_else(|| NO_VALUE.into()),
+            ColumnId::EcoreCpuPct => self
+                .ecore_cpu_pct
+                .map(format_pct)
+                .unwrap_or_else(|| NO_VALUE.into()),
+            ColumnId::Ipc => self
+                .ipc
+                .map(|v| format!("{v:.2}"))
                 .unwrap_or_else(|| NO_VALUE.into()),
             ColumnId::Ppid => self.ppid.to_string(),
             ColumnId::OpenFiles => self
@@ -907,6 +935,15 @@ pub struct HistorySnapshot {
     pub gpu: Vec<GpuPoint>,
 }
 
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AppleSiliconStats {
+    pub cpu_watts: f64,
+    pub gpu_watts: f64,
+    pub ane_watts: f64,
+    pub dram_watts: f64,
+    pub total_watts: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct SystemSnapshot {
     pub sample_duration_us: u64,
@@ -921,6 +958,7 @@ pub struct SystemSnapshot {
     pub network: SystemNetworkStats,
     pub gpu: SystemGpuStats,
     pub energy: SystemEnergyStats,
+    pub soc: Option<AppleSiliconStats>,
     pub processes: ProcessObservation,
     pub history: HistorySnapshot,
 }

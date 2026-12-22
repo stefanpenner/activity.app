@@ -45,12 +45,16 @@ struct PrevSample {
     read_abstime_ns: u64,
     cpu_total_ns: u64,
     pcore_total_ns: u64,
+    instructions: u64,
+    cycles: u64,
     idle_wakeups: u64,
     disk_read: u64,
     disk_written: u64,
     energy_nj: u64,
     last_cpu_pct: Option<f64>,
     last_pcore_cpu_pct: Option<f64>,
+    last_ecore_cpu_pct: Option<f64>,
+    last_ipc: Option<f64>,
     last_idle_wakeups_per_sec: Option<f64>,
     last_disk_read_rate: Option<f64>,
     last_disk_write_rate: Option<f64>,
@@ -415,7 +419,8 @@ impl ProcessCollector {
                 m
             };
 
-            let (mut cpu_pct, mut pcore_cpu_pct, mut cpu_time_ns) = (None, None, None);
+            let (mut cpu_pct, mut pcore_cpu_pct, mut ecore_cpu_pct, mut ipc, mut cpu_time_ns) =
+                (None, None, None, None, None);
             let mut idle_wakeups_per_sec = None;
             let (mut phys_footprint, mut resident_size, mut wired_size) = (None, None, None);
             let (mut peak_footprint, mut neural_footprint, mut pageins) = (None, None, None);
@@ -459,6 +464,8 @@ impl ProcessCollector {
                         update_baseline = false;
                         cpu_pct = prev.last_cpu_pct;
                         pcore_cpu_pct = prev.last_pcore_cpu_pct;
+                        ecore_cpu_pct = prev.last_ecore_cpu_pct;
+                        ipc = prev.last_ipc;
                         idle_wakeups_per_sec = prev.last_idle_wakeups_per_sec;
                         disk_read_rate = prev.last_disk_read_rate;
                         disk_write_rate = prev.last_disk_write_rate;
@@ -472,6 +479,20 @@ impl ProcessCollector {
                         cpu_pct = safe_cpu_pct(prev.cpu_total_ns, total_cpu_ns, dt_ns, self.num_cpus);
                         pcore_cpu_pct =
                             safe_cpu_pct(prev.pcore_total_ns, total_pcore_ns, dt_ns, self.num_cpus);
+                        ecore_cpu_pct = match (cpu_pct, pcore_cpu_pct) {
+                            (Some(c), Some(p)) => Some((c - p).max(0.0)),
+                            _ => None,
+                        };
+                        if ru.ri_instructions >= prev.instructions && ru.ri_cycles > prev.cycles {
+                            let di = ru.ri_instructions - prev.instructions;
+                            let dc = ru.ri_cycles - prev.cycles;
+                            if dc >= 1000 {
+                                let ratio = (di as f64) / (dc as f64);
+                                if ratio.is_finite() && (0.0..=16.0).contains(&ratio) {
+                                    ipc = Some(ratio);
+                                }
+                            }
+                        }
                         idle_wakeups_per_sec =
                             safe_delta_rate(prev.idle_wakeups, ru.ri_pkg_idle_wkups, dt_ns);
                         disk_read_rate =
@@ -517,12 +538,16 @@ impl ProcessCollector {
                             read_abstime_ns: read_abs_ns,
                             cpu_total_ns: total_cpu_ns,
                             pcore_total_ns: total_pcore_ns,
+                            instructions: ru.ri_instructions,
+                            cycles: ru.ri_cycles,
                             idle_wakeups: ru.ri_pkg_idle_wkups,
                             disk_read: ru.ri_diskio_bytesread,
                             disk_written: ru.ri_diskio_byteswritten,
                             energy_nj: ru.ri_energy_nj,
                             last_cpu_pct: cpu_pct,
                             last_pcore_cpu_pct: pcore_cpu_pct,
+                            last_ecore_cpu_pct: ecore_cpu_pct,
+                            last_ipc: ipc,
                             last_idle_wakeups_per_sec: idle_wakeups_per_sec,
                             last_disk_read_rate: disk_read_rate,
                             last_disk_write_rate: disk_write_rate,
@@ -650,6 +675,8 @@ impl ProcessCollector {
                 is_privileged_restricted: is_restricted,
                 cpu_pct,
                 pcore_cpu_pct,
+                ecore_cpu_pct,
+                ipc,
                 cpu_time_ns,
                 threads,
                 open_files,

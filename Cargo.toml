@@ -35,7 +35,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSImageView",
     "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSMenuToolbarItem", "NSOutlineView", "NSPanel", "NSResponder",
     "NSRunningApplication", "NSScreen", "NSScrollView", "NSSearchField", "NSSearchToolbarItem",
-    "NSSegmentedControl", "NSSplitView", "NSStackView", "NSTabView",
+    "NSSegmentedControl", "NSSplitView", "NSStackView", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTabView",
     "NSTabViewItem", "NSTableCellView", "NSTableColumn", "NSTableHeaderCell", "NSTableHeaderView",
     "NSTableRowView", "NSTableView", "NSText", "NSTextField", "NSTextFieldCell", "NSTextView",
     "NSToolbar", "NSToolbarItem", "NSView", "NSVisualEffectView", "NSWindow",

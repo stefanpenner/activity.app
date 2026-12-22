@@ -10,6 +10,7 @@
 //!   complete versioned batches stamped with producer `abs_ns` (no 40 ms partial batch commits).
 //! - Consumer computes rates ONCE per distinct producer `gen` using producer `abs_ns` deltas.
 
+use crate::sys::adapters::nstat_native::NativeNStatAdapter;
 use crate::tcb::ffi_guard::{mach_absolute_time, mach_timebase_info, MachTimebaseInfo};
 use crate::tcb::math::{safe_delta_rate, CpuTimebase};
 use std::collections::HashMap;
@@ -334,6 +335,8 @@ fn open_pty_cloexec() -> Option<(OwnedFd, OwnedFd)> {
 }
 
 pub struct NetStatsAdapter {
+    prefer_native_nstat: bool,
+    native: Option<NativeNStatAdapter>,
     program: String,
     args: Vec<String>,
     timebase: CpuTimebase,
@@ -348,7 +351,18 @@ pub struct NetStatsAdapter {
 }
 
 impl NetStatsAdapter {
+    /// Creates the default macOS per-process network adapter: prefers the zero-subprocess
+    /// in-process `NetworkStatistics.framework` (`NStatManager`) engine, automatically
+    /// falling back to the hardened controlling-PTY `/usr/bin/nettop` engine if unavailable.
     pub fn new() -> Self {
+        let mut this = Self::new_pty_nettop();
+        this.prefer_native_nstat = true;
+        this
+    }
+
+    /// Creates an adapter explicitly backed by the hardened controlling-PTY `/usr/bin/nettop`
+    /// subprocess (useful for fallback verification & SIGKILL regression testing).
+    pub fn new_pty_nettop() -> Self {
         let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
         unsafe {
             mach_timebase_info(&mut tb);
@@ -379,6 +393,8 @@ impl NetStatsAdapter {
         stale_ttl_ns: u64,
     ) -> Self {
         Self {
+            prefer_native_nstat: false,
+            native: None,
             program: program.to_string(),
             args: args.iter().map(|s| s.to_string()).collect(),
             timebase,
@@ -396,7 +412,14 @@ impl NetStatsAdapter {
         }
     }
 
+    pub fn is_using_native_nstat(&self) -> bool {
+        self.native.is_some()
+    }
+
     pub fn state(&self) -> HelperState {
+        if self.native.is_some() {
+            return HelperState::Running;
+        }
         self.shared
             .lock()
             .map(|g| g.state)
@@ -405,15 +428,31 @@ impl NetStatsAdapter {
 
     /// Invalidates consumer baselines and rejects any pre-discontinuity batches.
     pub fn invalidate_baseline(&mut self, now_abs_ns: u64) {
+        if let Some(ref mut n) = self.native {
+            n.invalidate_baseline();
+        }
         self.prev_batch = None;
         self.last_consumed_gen = 0;
         self.last_samples.clear();
         self.min_valid_abs_ns = now_abs_ns;
     }
 
-    /// Starts (or retries after `Failed`) the background helper worker.
-    /// Worker exclusively owns `Child` and `OwnedFd` — zero shared `child_pid`.
+    /// Starts (or retries after `Failed`) the per-process network engine.
+    /// Prefers zero-subprocess `NetworkStatistics.framework` when enabled, otherwise
+    /// launches the hardened controlling-PTY helper worker.
     pub fn ensure_started(&mut self) {
+        if self.native.is_some() {
+            return;
+        }
+        if self.prefer_native_nstat {
+            if let Some(native) = NativeNStatAdapter::try_start() {
+                self.native = Some(native);
+                if let Ok(mut g) = self.shared.lock() {
+                    g.state = HelperState::Running;
+                }
+                return;
+            }
+        }
         let cur_state = self.state();
         if cur_state == HelperState::Running {
             return;
@@ -568,6 +607,9 @@ impl NetStatsAdapter {
     }
 
     pub fn is_available(&self, now_abs_ns: u64) -> bool {
+        if self.native.is_some() {
+            return true;
+        }
         let Ok(g) = self.shared.lock() else {
             return false;
         };
@@ -583,6 +625,9 @@ impl NetStatsAdapter {
     /// Computes rates ONCE per distinct producer batch generation using producer timestamps.
     /// Returns an empty map once batches expire past `stale_ttl_ns` (e.g. after helper death).
     pub fn sample(&mut self, now_abs_ns: u64) -> HashMap<i32, NetProcSample> {
+        if let Some(ref mut native) = self.native {
+            return native.sample(now_abs_ns);
+        }
         let batch_opt = self.shared.lock().ok().and_then(|g| g.latest.clone());
         let Some(batch) = batch_opt else {
             return HashMap::new();
