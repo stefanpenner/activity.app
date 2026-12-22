@@ -606,7 +606,7 @@ pub fn record_instruments_for_target(mtm: MainThreadMarker, key: ProcKey, name: 
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let out_path = std::path::PathBuf::from(format!(
-        "/tmp/Activity-{safe_name}-{}-{ts}.trace",
+        "/private/tmp/Activity-{safe_name}-{}-{ts}.trace",
         key.pid()
     ));
 
@@ -790,7 +790,7 @@ pub fn capture_memgraph_for_target(mtm: MainThreadMarker, key: ProcKey, name: &s
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let out_path = std::path::PathBuf::from(format!(
-        "/tmp/Activity-{safe_name}-{}-{ts}.memgraph",
+        "/private/tmp/Activity-{safe_name}-{}-{ts}.memgraph",
         key.pid()
     ));
 

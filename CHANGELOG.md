@@ -2,6 +2,12 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.4] - 2026-12-21
+
+### Fixes
+- **Spotlight Diagnostics (`mddiagnose`)**: Switched from `-f /tmp` (which breaks on macOS 27 APFS firmlinks resolving `/tmp` to `/.resolve/1/tmp/` with exit 255) to `-f /private/var/tmp` (Apple's canonical default).
+- **Canonical `/private/tmp` paths**: Updated `Spindump`, `Tailspin`, `.memgraph`, and Instruments `.trace` output paths from `/tmp` symlink to canonical `/private/tmp`.
+
 ## [0.1.3] - 2026-12-21
 
 ### Added & Fixed

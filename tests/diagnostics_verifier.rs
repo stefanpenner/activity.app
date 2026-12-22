@@ -78,7 +78,7 @@ fn all_diagnostic_binaries_exist_and_specs_use_valid_macos_flags() {
     assert!(!spin.shell_cmd.contains("open "), "Finder reveal must happen as logged-in user, not root");
     assert_eq!(
         spin.reveal_path.as_deref(),
-        Some(Path::new("/tmp/activity-spindump-1700000001.txt"))
+        Some(Path::new("/private/tmp/activity-spindump-1700000001.txt"))
     );
 
     let tail = build_privileged_diagnostic_spec(DiagnosticKind::Tailspin, 1700000002);
@@ -92,7 +92,7 @@ fn all_diagnostic_binaries_exist_and_specs_use_valid_macos_flags() {
     assert!(!tail.shell_cmd.contains(" -o "), "tailspin save takes a positional output path, not -o");
     assert_eq!(
         tail.reveal_path.as_deref(),
-        Some(Path::new("/tmp/activity-tailspin-1700000002.tailspin"))
+        Some(Path::new("/private/tmp/activity-tailspin-1700000002.tailspin"))
     );
 
     assert_eq!(
@@ -107,7 +107,11 @@ fn all_diagnostic_binaries_exist_and_specs_use_valid_macos_flags() {
 
     let spot = build_privileged_diagnostic_spec(DiagnosticKind::SpotlightDiagnostics, 1700000004);
     assert_eq!(spot.binary_path, "/usr/bin/mddiagnose");
-    assert_eq!(spot.shell_cmd, "/usr/bin/mddiagnose -f /tmp");
+    assert_eq!(spot.shell_cmd, "/usr/bin/mddiagnose -f /private/var/tmp");
+    assert!(
+        !spot.shell_cmd.contains(" /tmp"),
+        "mddiagnose must not target /tmp symlink (breaks on APFS /.resolve/1/tmp)"
+    );
     assert!(!spot.shell_cmd.contains("open "), "mddiagnose reveals its archive itself");
     assert!(spot.reveal_path.is_none());
 

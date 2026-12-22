@@ -628,7 +628,7 @@ pub fn build_privileged_diagnostic_spec(
     match kind {
         DiagnosticKind::Spindump => {
             let out_path = std::path::PathBuf::from(format!(
-                "/tmp/activity-spindump-{timestamp_secs}.txt"
+                "/private/tmp/activity-spindump-{timestamp_secs}.txt"
             ));
             let shell_cmd = format!(
                 "/usr/sbin/spindump -noTarget 5 10 -o '{}'",
@@ -648,7 +648,7 @@ pub fn build_privileged_diagnostic_spec(
         }
         DiagnosticKind::Tailspin => {
             let out_path = std::path::PathBuf::from(format!(
-                "/tmp/activity-tailspin-{timestamp_secs}.tailspin"
+                "/private/tmp/activity-tailspin-{timestamp_secs}.tailspin"
             ));
             // Never call `tailspin enable` if already enabled — re-applying config resets
             // the kernel ring buffer and causes `tailspin save` to fail (< 0.5s minimum).
@@ -672,8 +672,11 @@ pub fn build_privileged_diagnostic_spec(
             kind,
             binary_path: "/usr/bin/mddiagnose",
             title: "Run Spotlight Diagnostics?",
-            info: "Runs Apple's /usr/bin/mddiagnose utility, writes the diagnostic archive to /tmp, and reveals it in Finder when complete. Administrator privileges are required.".to_string(),
-            shell_cmd: "/usr/bin/mddiagnose -f /tmp".to_string(),
+            // Do NOT pass `-f /tmp`: on macOS 27 APFS firmlinks `/tmp` resolves to `/.resolve/1/tmp/`
+            // and causes `mddiagnose` to fail with exit 255. Passing `-f /private/var/tmp` (mddiagnose's
+            // canonical default) avoids the symlink completely and reveals the archive in Finder.
+            info: "Runs Apple's /usr/bin/mddiagnose utility, writes the diagnostic archive to /private/var/tmp, and reveals it in Finder when complete. Administrator privileges are required.".to_string(),
+            shell_cmd: "/usr/bin/mddiagnose -f /private/var/tmp".to_string(),
             reveal_path: None,
         },
         DiagnosticKind::SystemDiagnostics => PrivilegedDiagnosticSpec {
