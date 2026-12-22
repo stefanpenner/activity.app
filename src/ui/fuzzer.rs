@@ -1292,7 +1292,34 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
     }
 
     // Phase 3B: Live steady-state ticks on a single tab (CPU) must NOT trigger full reloadData()!
-    wd.tick("phase3b: live steady-state zero-flicker check");
+    // Also post NSProcessInfoThermalStateDidChangeNotification & PowerStateDidChangeNotification
+    // from a BACKGROUND thread (matching macOS libsystem_notify delivery) while pumping the main
+    // NSRunLoop (avoiding deadlock if AppKit's own observers dispatch_sync onto main) to verify
+    // zero AppKit main-thread violations!
+    wd.tick("phase3b: background thermal notification + live steady-state zero-flicker check");
+    let bg_done = Arc::new(AtomicBool::new(false));
+    let bg_done_tx = Arc::clone(&bg_done);
+    let bg_notify = std::thread::spawn(move || {
+        let nc = objc2_foundation::NSNotificationCenter::defaultCenter();
+        unsafe {
+            nc.postNotificationName_object(
+                objc2_foundation::NSProcessInfoThermalStateDidChangeNotification,
+                None,
+            );
+            nc.postNotificationName_object(
+                objc2_foundation::NSProcessInfoPowerStateDidChangeNotification,
+                None,
+            );
+        }
+        bg_done_tx.store(true, Ordering::Release);
+    });
+    while !bg_done.load(Ordering::Acquire) {
+        let pump = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.01);
+        rl.runUntilDate(&pump);
+    }
+    let _ = bg_notify.join();
+    let pump = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.05);
+    rl.runUntilDate(&pump);
     if let Some(seg) = live_ctrl.fuzz_tab_control() {
         seg.setSelectedSegment(TabKind::Cpu as isize);
         unsafe {

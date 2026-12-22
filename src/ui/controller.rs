@@ -47,7 +47,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[repr(C)]
@@ -123,6 +123,10 @@ pub struct AppControllerIvars {
     menubar: RefCell<MenuBarMeter>,
     inspectors: RefCell<HashMap<isize, Rc<RefCell<InspectorWindow>>>>,
     sample_windows: RefCell<Vec<Rc<SampleViewerWindow>>>,
+    /// Thread-safe main-queue trampoline for `NSProcessInfo` thermal/power notifications,
+    /// which Foundation posts on a background GCD worker thread (`libsystem_notify`).
+    /// Never accesses `RefCell` or AppKit from the delivering background thread!
+    thermal_gate: Mutex<Option<Arc<MainCallbackGate>>>,
 }
 
 define_class!(
@@ -166,12 +170,23 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _note: &NSNotification) {
             let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
-            let def_nc = NSNotificationCenter::defaultCenter();
+            let self_ptr = (self as *const AppController) as *mut c_void;
+        let t_gate = unsafe { MainCallbackGate::new(on_thermal_or_power_trampoline, self_ptr) };
+        if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
+            *tg = Some(t_gate);
+        }
+
+        let def_nc = NSNotificationCenter::defaultCenter();
             unsafe {
                 ws_nc.removeObserver(self);
                 def_nc.removeObserver(self);
             }
             self.ivars().menubar.borrow_mut().disable();
+            if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
+                if let Some(gate) = tg.take() {
+                    gate.invalidate();
+                }
+            }
             let (win, table, dl) = {
                 let mut st = self.ivars().state.borrow_mut();
                 if let Some(gate) = st.callback_gate.take() {
@@ -653,11 +668,19 @@ define_class!(
 
         #[unsafe(method(systemPowerOrThermalChanged:))]
         fn on_system_power_or_thermal_changed(&self, _note: &NSNotification) {
-            let lpm = NSProcessInfo::processInfo().isLowPowerModeEnabled();
-            if let Some(ref s) = self.ivars().state.borrow().sampler {
-                s.set_low_power_mode(lpm);
+            // `NSProcessInfoThermalStateDidChangeNotification` & `PowerStateDidChangeNotification`
+            // are posted by `libsystem_notify` on a background GCD worker thread!
+            // Bounce strictly to `_dispatch_main_q` via our thread-safe `MainCallbackGate`
+            // without touching any `RefCell` or AppKit API on this thread.
+            let gate_opt = self
+                .ivars()
+                .thermal_gate
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(gate) = gate_opt {
+                gate.enqueue_on_main_queue();
             }
-            self.update_window_subtitle();
         }
 
         #[unsafe(method(menuFilterMode:))]
@@ -1144,6 +1167,7 @@ impl AppController {
             menubar: RefCell::new(MenuBarMeter::new()),
             inspectors: RefCell::new(HashMap::new()),
             sample_windows: RefCell::new(Vec::new()),
+            thermal_gate: Mutex::new(None),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -1366,6 +1390,12 @@ impl AppController {
             if let Some(ref s) = snap_opt {
                 mb.update(mtm, s);
             }
+        }
+
+        let self_ptr = (self as *const AppController) as *mut c_void;
+        let t_gate = unsafe { MainCallbackGate::new(on_thermal_or_power_trampoline, self_ptr) };
+        if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
+            *tg = Some(t_gate);
         }
 
         let def_nc = NSNotificationCenter::defaultCenter();
@@ -2102,6 +2132,16 @@ impl AppController {
         self.sync_idle_and_mask();
     }
 
+    fn handle_system_power_or_thermal_on_main(&self) {
+        autoreleasepool(|_| {
+            let lpm = NSProcessInfo::processInfo().isLowPowerModeEnabled();
+            if let Some(ref s) = self.ivars().state.borrow().sampler {
+                s.set_low_power_mode(lpm);
+            }
+            self.update_window_subtitle();
+        });
+    }
+
     fn reapply_snapshot_now(&self, mtm: MainThreadMarker) {
         let snap = self.ivars().state.borrow().latest_snap.clone();
         if let Some(s) = snap {
@@ -2359,12 +2399,23 @@ impl AppController {
     #[cfg(feature = "ui-fuzzer")]
     pub(crate) fn fuzz_teardown(&self) {
         let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
+        let self_ptr = (self as *const AppController) as *mut c_void;
+        let t_gate = unsafe { MainCallbackGate::new(on_thermal_or_power_trampoline, self_ptr) };
+        if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
+            *tg = Some(t_gate);
+        }
+
         let def_nc = NSNotificationCenter::defaultCenter();
         unsafe {
             ws_nc.removeObserver(self);
             def_nc.removeObserver(self);
         }
         self.ivars().menubar.borrow_mut().disable();
+        if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
+            if let Some(gate) = tg.take() {
+                gate.invalidate();
+            }
+        }
         let (win, table, dl) = {
             let mut st = self.ivars().state.borrow_mut();
             if let Some(gate) = st.callback_gate.take() {
@@ -2397,6 +2448,14 @@ extern "C" fn on_snapshot_ready_trampoline(ctx: *mut c_void) {
     }
     let ctrl = unsafe { &*(ctx as *const AppController) };
     ctrl.on_snapshot_ready();
+}
+
+extern "C" fn on_thermal_or_power_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let ctrl = unsafe { &*(ctx as *const AppController) };
+    ctrl.handle_system_power_or_thermal_on_main();
 }
 
 fn make_symbol_button(
