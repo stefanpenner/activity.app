@@ -106,10 +106,16 @@ define_class!(
     unsafe impl NSObjectProtocol for AppController {}
 
     unsafe impl NSApplicationDelegate for AppController {
+        #[unsafe(method(applicationWillFinishLaunching:))]
+        fn will_finish_launching(&self, _note: &NSNotification) {
+            let mtm = MainThreadMarker::from(self);
+            self.setup_ui(mtm);
+        }
+
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _note: &NSNotification) {
             let mtm = MainThreadMarker::from(self);
-            self.setup_ui(mtm);
+            self.finish_post_launch_setup(mtm);
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -1192,11 +1198,23 @@ impl AppController {
             let app = NSApplication::sharedApplication(mtm);
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
+            window.displayIfNeeded();
+            // Flush CoreAnimation immediately so Frame 1 reaches WindowServer before
+            // AppKit finishes `_customizeMainMenu` / `applicationDidFinishLaunching:`.
+            unsafe {
+                if let Some(cls) = objc2::runtime::AnyClass::get(c"CATransaction") {
+                    let _: () = msg_send![cls, flush];
+                }
+            }
         } else {
             window.orderBack(None);
+            self.finish_post_launch_setup(mtm);
         }
+    }
 
-        // 4. Build Complete Oracle Menu Bar & Subscribe to Event-Driven NSWorkspace Notifications
+    /// Deferred post-Frame-1 setup (menu bar + NSWorkspace IPC) so Frame 1 reaches WindowServer
+    /// without blocking on `runningApplications()` IPC or menu item construction.
+    fn finish_post_launch_setup(&self, mtm: MainThreadMarker) {
         self.build_main_menu(mtm);
         self.sync_idle_and_mask();
 

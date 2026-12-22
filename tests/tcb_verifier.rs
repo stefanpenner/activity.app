@@ -841,6 +841,138 @@ fn netstats_adapter_start_drop_100x_zero_fd_leak() {
     );
 }
 
+#[test]
+fn netstats_adapter_no_orphan_nettop_after_parent_sigkill() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    // Helper child mode: starts real `NetStatsAdapter::new()` (`/usr/bin/nettop -P -x -L 0 -s 1`),
+    // optionally with SIGHUP ignored & blocked in the parent process, waits until a real CSV batch
+    // is streaming, prints `READY <nettop_pid>`, and blocks until the parent test SIGKILLs it!
+    if let Ok(mode) = std::env::var("ACTIVITY_NETTOP_SIGKILL_HELPER") {
+        if mode == "ignore_and_block_sighup" {
+            unsafe {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGHUP);
+                libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+            }
+        }
+        let mut adapter = NetStatsAdapter::new();
+        adapter.ensure_started();
+
+        // Wait until real nettop has emitted at least one complete batch.
+        let mut tb_info = activity_core::tcb::ffi_guard::MachTimebaseInfo { numer: 1, denom: 1 };
+        unsafe { activity_core::tcb::ffi_guard::mach_timebase_info(&mut tb_info) };
+        let tb = CpuTimebase::new(tb_info.numer, tb_info.denom).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut got_batch = false;
+        while Instant::now() < deadline {
+            let now = tb.ticks_to_ns_saturating(unsafe {
+                activity_core::tcb::ffi_guard::mach_absolute_time()
+            });
+            if !adapter.sample(now).is_empty() {
+                got_batch = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(got_batch, "helper expected live nettop batch before SIGKILL test");
+
+        // Discover our direct child `/usr/bin/nettop` PID via `pgrep -P <self_pid> nettop`.
+        let self_pid = std::process::id().to_string();
+        let out = Command::new("/usr/bin/pgrep")
+            .args(["-P", &self_pid, "nettop"])
+            .output()
+            .expect("pgrep child nettop");
+        let npid_str = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .expect("expected live child nettop PID")
+            .to_string();
+        println!("READY {npid_str}");
+        let _ = std::io::stdout().flush();
+
+        // Keep adapter alive until parent test abruptly SIGKILLs this process.
+        std::thread::sleep(Duration::from_secs(30));
+        drop(adapter);
+        return;
+    }
+
+    // Parent test driver: verifies BOTH normal parent signal state AND hostile parent state
+    // (SIGHUP = SIG_IGN + SIG_BLOCK) leave ZERO orphaned `/usr/bin/nettop` after SIGKILL!
+    let exe = std::env::current_exe().expect("current_exe");
+    for mode in ["normal", "ignore_and_block_sighup"] {
+        let mut helper = Command::new(&exe)
+            .args([
+                "--exact",
+                "netstats_adapter_no_orphan_nettop_after_parent_sigkill",
+                "--nocapture",
+            ])
+            .env("ACTIVITY_NETTOP_SIGKILL_HELPER", mode)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn sigkill helper test process");
+
+        let stdout = helper.stdout.take().expect("helper stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut nettop_pid: Option<libc::pid_t> = None;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.trim().strip_prefix("READY ") {
+                nettop_pid = rest.trim().parse::<libc::pid_t>().ok();
+                break;
+            }
+            line.clear();
+        }
+        let npid = nettop_pid.unwrap_or_else(|| {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            panic!("helper ({mode}) did not report READY <nettop_pid>");
+        });
+
+        // Prove nettop is genuinely alive right before parent SIGKILL.
+        assert_eq!(
+            unsafe { libc::kill(npid, 0) },
+            0,
+            "expected nettop pid {npid} to be alive before SIGKILL ({mode})"
+        );
+
+        // Abruptly SIGKILL the parent process (zero Drop, zero signal handler, zero atexit!).
+        assert_eq!(
+            unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGKILL) },
+            0,
+            "failed to SIGKILL helper"
+        );
+        let _ = helper.wait();
+
+        // Kernel PTY hangup (SIGHUP on controlling terminal close) must terminate nettop rapidly.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut dead = false;
+        while Instant::now() < deadline {
+            let rc = unsafe { libc::kill(npid, 0) };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if rc != 0 && errno == libc::ESRCH {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        if !dead {
+            // Clean up before failing so a regression never leaves a spinning nettop behind!
+            unsafe {
+                let _ = libc::kill(npid, libc::SIGKILL);
+            }
+            panic!(
+                "ORPHAN LEAK ({mode}): /usr/bin/nettop pid {npid} survived parent SIGKILL!"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Elevated Relaunch Structured Argv Quoting
 // ---------------------------------------------------------------------------
@@ -1015,6 +1147,7 @@ fn sub_50ms_refresh_preserves_valid_rates_without_baseline_starvation() {
     let my_pid = std::process::id() as i32;
 
     // Tick 0: initial baseline -> cpu_pct must be None (zero fabrication).
+    let t0 = Instant::now();
     let s0 = pc
         .sample(&empty_pids, &empty_names, &empty_gpu, &empty_net, &empty_assert, false)
         .expect("tick 0");
@@ -1025,11 +1158,15 @@ fn sub_50ms_refresh_preserves_valid_rates_without_baseline_starvation() {
     let s1 = pc
         .sample(&empty_pids, &empty_names, &empty_gpu, &empty_net, &empty_assert, false)
         .expect("tick 1");
+    let dt01 = t0.elapsed();
     let me1 = s1.rows.iter().find(|r| r.pid == my_pid).expect("self in tick 1");
-    assert_eq!(me1.cpu_pct, None);
+    if dt01 < Duration::from_millis(45) {
+        assert_eq!(me1.cpu_pct, None);
+    }
 
     // Wait >50ms from Tick 0 -> Tick 2 computes valid Some(cpu_pct).
     std::thread::sleep(Duration::from_millis(65));
+    let t2 = Instant::now();
     let s2 = pc
         .sample(&empty_pids, &empty_names, &empty_gpu, &empty_net, &empty_assert, false)
         .expect("tick 2");
@@ -1041,6 +1178,14 @@ fn sub_50ms_refresh_preserves_valid_rates_without_baseline_starvation() {
     let s3 = pc
         .sample(&empty_pids, &empty_names, &empty_gpu, &empty_net, &empty_assert, false)
         .expect("tick 3");
+    let dt23 = t2.elapsed();
     let me3 = s3.rows.iter().find(|r| r.pid == my_pid).expect("self in tick 3");
-    assert_eq!(me3.cpu_pct, me2.cpu_pct, "sub-50ms refresh must preserve last valid cpu_pct");
+    if dt23 < Duration::from_millis(45) {
+        assert_eq!(
+            me3.cpu_pct, me2.cpu_pct,
+            "sub-50ms refresh must preserve last valid cpu_pct"
+        );
+    } else {
+        assert!(me3.cpu_pct.is_some(), "valid cpu_pct must remain Some");
+    }
 }

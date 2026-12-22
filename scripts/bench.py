@@ -76,51 +76,196 @@ def get_rusage(pid):
         return None
     return ru
 
-def build_window_timer():
+def build_startup_probe():
+    """Compiles a pure CoreGraphics Swift probe (zero ML/Vision overhead!) that spawns the
+    target directly from t=0 and measures:
+      - WIN:   exec -> first on-screen window in WindowServer (ms)
+      - TABLE: exec -> first captured frame with populated process table rows (ms)
+      - CPU:   exec -> first captured frame with populated digits inside the '% CPU' column (ms)
+    """
     src = r'''
-import CoreGraphics
 import Foundation
+import CoreGraphics
+import ImageIO
+
 let targetName = CommandLine.arguments[1]
-let t0 = CFAbsoluteTimeGetCurrent()
-while CFAbsoluteTimeGetCurrent() - t0 < 10.0 {
-    let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
-    for w in list {
-        if let owner = w[kCGWindowOwnerName as String] as? String, owner == targetName,
-           let layer = w[kCGWindowLayer as String] as? Int, layer == 0 {
-            let pid = (w[kCGWindowOwnerPID as String] as? Int32) ?? 0
-            print(pid)
-            exit(0)
+let maxWaitSec = Double(CommandLine.arguments[2]) ?? 8.5
+let launchExec = CommandLine.arguments[3]
+let launchArgs = Array(CommandLine.arguments.dropFirst(4))
+
+let tmpDir = "/tmp/activity_probe_\(getpid())"
+try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+func loadPixels(_ path: String) -> (Int, Int, [UInt8])? {
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+    let w = cg.width, h = cg.height
+    var data = [UInt8](repeating: 0, count: w * h * 4)
+    guard let ctx = CGContext(data: &data, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return (w, h, data)
+}
+
+func countBright(_ w: Int, _ h: Int, _ data: [UInt8], x0: Int, x1: Int, y0: Int, y1: Int) -> Int {
+    var bright = 0
+    for y in stride(from: max(0, y0), to: min(h, y1), by: 2) {
+        for x in stride(from: max(0, x0), to: min(w, x1), by: 2) {
+            let i = (y * w + x) * 4
+            if data[i+3] == 255 && (Int(data[i]) > 140 || Int(data[i+1]) > 140 || Int(data[i+2]) > 140) {
+                bright += 1
+            }
         }
     }
-    usleep(4000)
+    return bright
 }
-exit(1)
+
+/// Finds the exact X positions of the crisp vertical table header dividers
+/// (`r in 52..85`, neutral gray, continuous >= 26px across the header bar).
+func findColumnDividers(_ w: Int, _ h: Int, _ data: [UInt8]) -> (Int, [Int]) {
+    var topY = 0, leftX = 0, rightX = w - 1
+    for y in 0..<h { if data[(y*w + w/2)*4 + 3] == 255 { topY = y; break } }
+    let midY = h / 2
+    for x in 0..<w { if data[(midY*w + x)*4 + 3] == 255 { leftX = x; break } }
+    for x in stride(from: w-1, through: 0, by: -1) { if data[(midY*w + x)*4 + 3] == 255 { rightX = x; break } }
+
+    var divs: [Int] = [leftX]
+    for x in (leftX + 100)..<(rightX - 20) {
+        var hits = 0
+        for dy in 108...152 {
+            let y = topY + dy
+            if y >= h { continue }
+            let i = (y * w + x) * 4
+            let r = Int(data[i]), g = Int(data[i+1]), b = Int(data[i+2])
+            if r >= 52 && r <= 85 && abs(r - g) < 6 && abs(g - b) < 6 {
+                hits += 1
+            }
+        }
+        if hits >= 26 {
+            if x - divs.last! > 40 {
+                divs.append(x)
+            }
+        }
+    }
+    divs.append(rightX)
+    return (topY, divs)
+}
+
+/// Returns true once EVERY primary metric column (columns 1..min(5, count-2), which always
+/// includes `% CPU` regardless of user column ordering) contains rendered digits (zero blank columns).
+func allPrimaryColumnsPopulated(_ w: Int, _ h: Int, _ data: [UInt8], topY: Int, divs: [Int]) -> Bool {
+    guard divs.count >= 4 else { return false }
+    let checkEnd = min(6, divs.count - 1)
+    let y0 = topY + 170
+    let y1 = min(h - 240, topY + 1000)
+    for k in 1..<checkEnd {
+        let x0 = divs[k] + 6
+        let x1 = divs[k + 1] - 6
+        if x1 - x0 < 40 { continue }
+        let b = countBright(w, h, data, x0: x0, x1: x1, y0: y0, y1: y1)
+        if b < 80 {
+            return false
+        }
+    }
+    return true
+}
+
+// Launch target process at exact t0!
+let target = Process()
+target.executableURL = URL(fileURLWithPath: launchExec)
+target.arguments = launchArgs
+target.standardOutput = FileHandle.nullDevice
+target.standardError = FileHandle.nullDevice
+let t0 = CFAbsoluteTimeGetCurrent()
+try? target.run()
+
+var tWin: Double = -1
+var tTable: Double = -1
+var tCpu: Double = -1
+var wid: CGWindowID = 0
+var idx = 0
+var cachedDivs: (Int, [Int])? = nil
+
+while CFAbsoluteTimeGetCurrent() - t0 < maxWaitSec {
+    if wid == 0 {
+        let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in list {
+            let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? -1
+            let bounds = (w[kCGWindowBounds as String] as? [String: Any]) ?? [:]
+            let width = (bounds["Width"] as? Double) ?? 0
+            if owner == targetName && layer == 0 && width > 400 {
+                wid = (w[kCGWindowNumber as String] as? CGWindowID) ?? 0
+                tWin = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                break
+            }
+        }
+        if wid == 0 { usleep(3000); continue }
+    }
+    // Timestamp right before screencapture so PNG encoding time (~110ms) isn't billed to the app!
+    let tCap = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+    let path = "\(tmpDir)/f_\(idx).png"
+    idx += 1
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    p.arguments = ["-l", "\(wid)", "-x", "-o", path]
+    try? p.run()
+    p.waitUntilExit()
+    if FileManager.default.fileExists(atPath: path), let (w, h, data) = loadPixels(path) {
+        if tTable < 0 {
+            let b = countBright(w, h, data, x0: w/10, x1: (w*9)/10, y0: h/4, y1: (h*65)/100)
+            if b >= 800 { tTable = tCap }
+        }
+        if tTable >= 0 {
+            if cachedDivs == nil {
+                cachedDivs = findColumnDividers(w, h, data)
+            }
+            let (topY, divs) = cachedDivs!
+            if allPrimaryColumnsPopulated(w, h, data, topY: topY, divs: divs) {
+                tCpu = tCap
+                break
+            }
+        }
+    }
+    if tCap < 1500.0 {
+        usleep(20000)
+    } else {
+        usleep(120000)
+    }
+}
+
+print(String(format: "WIN=%.1f TABLE=%.1f CPU=%.1f", tWin, tTable, tCpu))
 '''
-    sp = "/tmp/activity_bench_wintimer.swift"
-    bp = "/tmp/activity_bench_wintimer"
-    if not os.path.exists(bp):
-        with open(sp, "w") as f:
-            f.write(src)
-        subprocess.check_call(["swiftc", "-O", sp, "-o", bp])
+    sp = "/tmp/activity_bench_startup_probe.swift"
+    bp = "/tmp/activity_bench_startup_probe"
+    with open(sp, "w") as f:
+        f.write(src)
+    subprocess.check_call(["swiftc", "-O", sp, "-o", bp])
     return bp
 
-def measure_launch(wintimer, label, launch_fn, owner_name, kill_fn, runs=3):
-    times = []
+def measure_startup_phases(probe_bin, label, launch_cmd, owner_name, kill_fn, runs=3, max_wait=8.5):
+    wins, tables, cpus = [], [], []
     for _ in range(runs):
-        watcher = subprocess.Popen([wintimer, owner_name], stdout=subprocess.PIPE, text=True)
-        time.sleep(0.04)
-        t0 = time.perf_counter()
-        proc = launch_fn()
-        out, _ = watcher.communicate(timeout=12)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        pid = int(out.strip()) if out.strip().isdigit() else (proc.pid if proc else 0)
-        times.append(elapsed_ms)
-        kill_fn(proc, pid)
+        kill_fn(None, 0)
         time.sleep(0.35)
-    times.sort()
-    med = times[len(times) // 2]
-    print(f"  LAUNCH {label:28s}: median={med:6.1f} ms  runs={[round(x,1) for x in times]}")
-    return med
+        out = subprocess.check_output(
+            [probe_bin, owner_name, str(max_wait)] + launch_cmd,
+            text=True,
+            timeout=max_wait + 25,
+        )
+        kill_fn(None, 0)
+        for tok in out.strip().split():
+            if tok.startswith("WIN="): wins.append(float(tok[4:]))
+            elif tok.startswith("TABLE="): tables.append(float(tok[6:]))
+            elif tok.startswith("CPU="): cpus.append(float(tok[4:]))
+    wins.sort(); tables.sort(); cpus.sort()
+    mw, mt, mc = wins[len(wins)//2], tables[len(tables)//2], cpus[len(cpus)//2]
+    print(
+        f"  STARTUP {label:26s}: window={mw:6.1f} ms | table={mt:6.1f} ms | "
+        f"first_real_CPU={mc:6.1f} ms  (cpu_runs={[round(x,0) for x in cpus]})"
+    )
+    return {"win": mw, "table": mt, "cpu": mc}
 
 def parse_footprint(pid):
     out = subprocess.run(["footprint", "-p", str(pid)], capture_output=True, text=True).stdout
@@ -144,7 +289,7 @@ def measure_steady(label, launch_fn, find_pid_fn, kill_fn, hide_after_start=Fals
     pid = find_pid_fn(proc)
     if hide_after_start:
         subprocess.run(
-            ["osascript", "-e", 'tell application "System Events" to set visible of process "Activity" to false'],
+            ["osascript", "-e", f'tell application "System Events" to set visible of (first process whose unix id is {pid}) to false'],
             capture_output=True,
         )
     time.sleep(max(0.5, warmup - 1.5))
@@ -185,23 +330,26 @@ def main():
     for line in out.strip().splitlines():
         print(" ", line)
 
-    # 2. Cold launch + time-to-first-real-CPU
-    print("\n[2] Launch Latency & Time-to-First-Real-CPU")
-    wt = build_window_timer()
-    measure_launch(
-        wt,
+    # 2. Cold launch + Time-to-First-Populated-Table + Time-to-First-Real-%CPU
+    print("\n[2] Startup Latency (Window -> Populated Table -> First Real % CPU)")
+    probe = build_startup_probe()
+    measure_startup_phases(
+        probe,
         "activity-rs",
-        lambda: subprocess.Popen([BIN, "--tab", "cpu", "--interval", "1000"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+        [BIN, "--tab", "cpu", "--interval", "1000"],
         "Activity",
-        lambda p, pid: (p.send_signal(signal.SIGTERM), p.wait(timeout=3)),
+        lambda p, pid: subprocess.run(["killall", "activity-rs"], capture_output=True),
+        max_wait=2.5,
     )
     if with_oracle:
-        measure_launch(
-            wt,
+        subprocess.run(["defaults", "write", "com.apple.ActivityMonitor", "SelectedTab", "-int", "0"], check=False)
+        measure_startup_phases(
+            probe,
             "Oracle Activity Monitor",
-            lambda: subprocess.Popen(["open", "-a", "Activity Monitor"]),
+            ["/usr/bin/open", "-a", "Activity Monitor"],
             "Activity Monitor",
-            lambda p, pid: (subprocess.run(["osascript", "-e", 'quit app "Activity Monitor"'], check=False), time.sleep(0.3)),
+            lambda p, pid: (subprocess.run(["killall", "Activity Monitor"], capture_output=True), time.sleep(0.25)),
+            max_wait=8.5,
         )
 
     # 3. Steady-state (5s active matched, 1s active fast, hidden/occluded, and Oracle)
@@ -232,6 +380,23 @@ def main():
             lambda p: int(subprocess.check_output(["pgrep", "-x", "Activity Monitor"], text=True).split()[0]),
             lambda p, pid: subprocess.run(["osascript", "-e", 'quit app "Activity Monitor"'], check=False),
         )
+
+    # 4. Sanity check: verify zero orphaned `nettop` helpers (PPID=1) leaked during benchmarking
+    ps_out = subprocess.run(["ps", "-Ao", "pid,ppid,command"], capture_output=True, text=True).stdout
+    orphans = [
+        line.strip()
+        for line in ps_out.splitlines()
+        if "/usr/bin/nettop" in line and "-J packets_in,bytes_in,packets_out,bytes_out" in line
+    ]
+    if orphans:
+        print("\n[!] WARNING: orphaned nettop helper(s) detected, cleaning up:")
+        for line in orphans:
+            print("   ", line)
+            try:
+                os.kill(int(line.split()[0]), signal.SIGKILL)
+            except Exception:
+                pass
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

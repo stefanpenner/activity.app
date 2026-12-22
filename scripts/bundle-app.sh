@@ -7,12 +7,8 @@ cd "$ROOT"
 echo "Building release binary..."
 cargo build --release
 
-BIN="target/release/activity-rs"
-if [ ! -f "$BIN" ]; then
-    # Respect custom CARGO_TARGET_DIR if set (e.g. ~/.cache/cargo-target)
-    TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
-    BIN="$TARGET_DIR/release/activity-rs"
-fi
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
+BIN="$TARGET_DIR/release/activity-rs"
 
 APP="$ROOT/dist/Activity.app"
 rm -rf "$APP"

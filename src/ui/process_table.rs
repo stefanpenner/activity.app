@@ -28,7 +28,7 @@ use crate::ui::prefs::Prefs;
 use crate::ui::table_policy::{apply_table_policy, FilterMode};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{define_class, msg_send, sel, AnyThread, DeclaredClass, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAnimationContext, NSAutoresizingMaskOptions, NSCell, NSColor, NSControlSize,
     NSControlTextEditingDelegate, NSFont, NSFontWeightRegular, NSImage, NSLineBreakMode, NSMenu,
@@ -338,6 +338,9 @@ pub struct TableState {
     pub invalidated_row_count: u64,
     static_strings: StaticCellStrings,
     user_ns_cache: HashMap<Arc<str>, Retained<NSString>>,
+    name_ns_cache: HashMap<Arc<str>, Retained<NSString>>,
+    /// Zero-allocation NSTableColumn pointer -> ColumnId cache (rebuilt in `rebuild_columns`).
+    col_id_cache: HashMap<usize, ColumnId>,
 }
 
 impl TableState {
@@ -377,7 +380,18 @@ impl TableState {
             invalidated_row_count: 0,
             static_strings: StaticCellStrings::new(),
             user_ns_cache: HashMap::new(),
+            name_ns_cache: HashMap::with_capacity(512),
+            col_id_cache: HashMap::with_capacity(16),
         }
+    }
+
+    #[inline]
+    fn resolve_col_id(&self, col_obj: &NSTableColumn) -> Option<ColumnId> {
+        let ptr = (col_obj as *const NSTableColumn) as usize;
+        if let Some(&cid) = self.col_id_cache.get(&ptr) {
+            return Some(cid);
+        }
+        ColumnId::from_id(&col_obj.identifier().to_string())
     }
 
     #[inline]
@@ -507,15 +521,55 @@ impl TableState {
     }
 
     pub fn format_cell_ns(&mut self, key: ProcKey, col: ColumnId) -> Retained<NSString> {
-        if col == ColumnId::User {
-            if let Some(user_arc) = self.row_ref(key).map(|r| Arc::clone(&r.user)) {
-                return self
-                    .user_ns_cache
-                    .entry(user_arc.clone())
-                    .or_insert_with(|| NSString::from_str(&user_arc))
-                    .clone();
+        match col {
+            ColumnId::User => {
+                if let Some(user_arc) = self.row_ref(key).map(|r| Arc::clone(&r.user)) {
+                    return self
+                        .user_ns_cache
+                        .entry(user_arc.clone())
+                        .or_insert_with(|| NSString::from_str(&user_arc))
+                        .clone();
+                }
+                return self.static_strings.no_value.clone();
             }
-            return self.static_strings.no_value.clone();
+            ColumnId::ProcessName => {
+                let lc = self.effective_lifecycle(key);
+                if matches!(lc, ProcLifecycle::Alive | ProcLifecycle::Stopped) {
+                    if let Some(name_arc) = self.row_ref(key).map(|r| Arc::clone(&r.name)) {
+                        if self.name_ns_cache.len() > 2048 {
+                            self.name_ns_cache.clear();
+                        }
+                        return self
+                            .name_ns_cache
+                            .entry(name_arc.clone())
+                            .or_insert_with(|| NSString::from_str(&name_arc))
+                            .clone();
+                    }
+                    return self.static_strings.no_value.clone();
+                }
+            }
+            ColumnId::Kind => {
+                return match self.row_ref(key).map(|r| r.kind) {
+                    Some(crate::model::ProcessKind::Apple) => self.static_strings.apple.clone(),
+                    Some(crate::model::ProcessKind::Intel) => self.static_strings.intel.clone(),
+                    _ => self.static_strings.no_value.clone(),
+                };
+            }
+            ColumnId::PreventingSleep => {
+                return match self.row_ref(key).map(|r| r.preventing_sleep) {
+                    Some(true) => self.static_strings.yes.clone(),
+                    Some(false) => self.static_strings.no.clone(),
+                    None => self.static_strings.no_value.clone(),
+                };
+            }
+            ColumnId::AppNap => {
+                return match self.row_ref(key).and_then(|r| r.app_nap) {
+                    Some(true) => self.static_strings.yes.clone(),
+                    Some(false) => self.static_strings.no.clone(),
+                    None => self.static_strings.no_value.clone(),
+                };
+            }
+            _ => {}
         }
         let text = self.format_cell_for(key, col);
         if let Some(cached) = self.static_strings.get_cached(&text) {
@@ -538,24 +592,16 @@ fn app_bundle_path(exe_path: Option<&str>) -> Option<&str> {
     Some(&path_key[..idx + 4])
 }
 
-/// Fetches & rasterizes a 16x16 app bundle icon strictly OUTSIDE any `RefCell` borrow.
+/// Fetches a native 16pt Retina app bundle icon strictly OUTSIDE any `RefCell` borrow.
+/// Avoids deprecated `lockFocus()` software bitmap rasterization so Frame 1 stays instant
+/// and crisp at 2x Retina with zero extra `CG Image` / `NSCachedImageRep` memory bloat.
 fn load_16pt_bundle_icon_unlocked(bundle_path: &str) -> Retained<NSImage> {
     autoreleasepool(|_| {
         let ws = NSWorkspace::sharedWorkspace();
         let raw = ws.iconForFile(&NSString::from_str(bundle_path));
-        rasterize_16pt_icon(&raw)
+        raw.setSize(CGSize::new(16.0, 16.0));
+        raw
     })
-}
-
-fn rasterize_16pt_icon(src: &NSImage) -> Retained<NSImage> {
-    let target = NSImage::initWithSize(NSImage::alloc(), CGSize::new(16.0, 16.0));
-    #[allow(deprecated)]
-    {
-        target.lockFocus();
-        src.drawInRect(CGRect::new(CGPoint::ZERO, CGSize::new(16.0, 16.0)));
-        target.unlockFocus();
-    }
-    target
 }
 
 // ---------------------------------------------------------------------------
@@ -630,17 +676,17 @@ define_class!(
             item: &AnyObject,
         ) {
             let Some(col_obj) = table_column else { return };
-            let Some(col) = ColumnId::from_id(&col_obj.identifier().to_string()) else {
-                return;
-            };
             let Some(pi) = item.downcast_ref::<ProcessItem>() else {
                 return;
             };
             let key = pi.key();
 
-            // Read state & drop borrow BEFORE any AppKit icon lookup/rasterization!
-            let (cached_icon, uncached_bundle, color) = {
+            // Read state & drop borrow BEFORE any AppKit icon lookup!
+            let (col, cached_icon, uncached_bundle, color) = {
                 let st = self.ivars().state.borrow();
+                let Some(col) = st.resolve_col_id(col_obj) else {
+                    return;
+                };
                 let (exe_opt, is_dim) = match st.row_ref(key) {
                     Some(row) => (
                         if col == ColumnId::ProcessName {
@@ -671,7 +717,7 @@ define_class!(
                 } else {
                     st.label_color.clone()
                 };
-                (cached_ic, miss_bundle, c)
+                (col, cached_ic, miss_bundle, c)
             };
 
             let icon = match (cached_icon, uncached_bundle) {
@@ -895,9 +941,10 @@ impl ProcessTableDelegate {
         item: Option<&AnyObject>,
     ) -> Option<Retained<AnyObject>> {
         let col_obj = table_column?;
-        let col = ColumnId::from_id(&col_obj.identifier().to_string())?;
         let pi = item?.downcast_ref::<ProcessItem>()?;
-        let ns_str = self.ivars().state.borrow_mut().format_cell_ns(pi.key(), col);
+        let mut st = self.ivars().state.borrow_mut();
+        let col = st.resolve_col_id(col_obj)?;
+        let ns_str = st.format_cell_ns(pi.key(), col);
         let ns_obj: Retained<NSObject> = Retained::into_super(ns_str);
         Some(ns_obj.into())
     }
@@ -1276,6 +1323,19 @@ impl ProcessTable {
             self.outline.moveColumn_toColumn(p_idx, 0);
         }
 
+        // Populate zero-allocation NSTableColumn pointer -> ColumnId lookup cache
+        {
+            let mut st = self.delegate.ivars().state.borrow_mut();
+            st.col_id_cache.clear();
+            let all_cols = self.outline.tableColumns();
+            for i in 0..all_cols.count() {
+                let c = all_cols.objectAtIndex(i);
+                if let Some(cid) = ColumnId::from_id(&c.identifier().to_string()) {
+                    st.col_id_cache.insert((&*c as *const NSTableColumn) as usize, cid);
+                }
+            }
+        }
+
         if let Some(hv) = self.outline.headerView() {
             let hmenu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Columns"));
             for &avail in tab.available_columns() {
@@ -1628,6 +1688,51 @@ impl ProcessTable {
                 // Pre-create ProcessItem handles for all inserted keys OUTSIDE any borrow/update!
                 let _ = self.ensure_items_unlocked(mtm, &inserted_keys);
 
+                // Convert LIS-minimal `(remove_idxs, moves, insert_idxs)` into a 2-batch
+                // `EffectNone` update (`removeItemsAtIndexes` + `insertItemsAtIndexes`).
+                // Why? On macOS `NSTableViewStyle::Inset`, `moveItemAtIndex:inParent:toIndex:inParent:`
+                // has no `withAnimation:` flag and forces AppKit to allocate temporary
+                // `NSWrapperCellView` backing layers + IOSurfaces and perform TWO full
+                // `CA::Transaction::commit()` passes per tick! Batching displaced keys with
+                // `EffectNone` preserves the exact LIS-stationary rows and scroll offset with
+                // ZERO `NSWrapperCellView` churn and ZERO `reloadData()`.
+                let (batch_remove_idxs, batch_insert_idxs) = {
+                    let st = self.delegate.ivars().state.borrow();
+                    let old_keys = &st.presentation_roots;
+                    if ops.moves.is_empty() {
+                        (ops.remove_idxs.clone(), ops.insert_idxs.clone())
+                    } else {
+                        let mut sim = old_keys.clone();
+                        for &idx in ops.remove_idxs.iter().rev() {
+                            sim.remove(idx);
+                        }
+                        let mut moved_keys: HashSet<ProcKey> =
+                            HashSet::with_capacity(ops.moves.len());
+                        for &(src, dst) in &ops.moves {
+                            let k = sim.remove(src);
+                            moved_keys.insert(k);
+                            sim.insert(dst, k);
+                        }
+                        let old_set: HashSet<ProcKey> = old_keys.iter().copied().collect();
+                        let new_set: HashSet<ProcKey> = new_flat_keys.iter().copied().collect();
+                        let rem: Vec<usize> = old_keys
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, k)| {
+                                (!new_set.contains(k) || moved_keys.contains(k)).then_some(i)
+                            })
+                            .collect();
+                        let ins: Vec<usize> = new_flat_keys
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, k)| {
+                                (!old_set.contains(k) || moved_keys.contains(k)).then_some(i)
+                            })
+                            .collect();
+                        (rem, ins)
+                    }
+                };
+
                 let _guard = ReloadGuard::enter(&self.delegate.ivars().in_reload_depth);
                 NSAnimationContext::beginGrouping();
                 let ctx = NSAnimationContext::currentContext();
@@ -1636,16 +1741,16 @@ impl ProcessTable {
 
                 self.outline.beginUpdates();
 
-                // Step 1: Lockstep removals (mutate presentation_roots FIRST, drop borrow, call AppKit)
-                if !ops.remove_idxs.is_empty() {
+                // Step 1: Single batched EffectNone removal of exited + displaced keys
+                if !batch_remove_idxs.is_empty() {
                     {
                         let mut st = self.delegate.ivars().state.borrow_mut();
-                        for &idx in ops.remove_idxs.iter().rev() {
+                        for &idx in batch_remove_idxs.iter().rev() {
                             st.presentation_roots.remove(idx);
                         }
                     }
                     let set = objc2_foundation::NSMutableIndexSet::indexSet();
-                    for &idx in &ops.remove_idxs {
+                    for &idx in &batch_remove_idxs {
                         set.addIndex(idx);
                     }
                     unsafe {
@@ -1657,34 +1762,17 @@ impl ProcessTable {
                     }
                 }
 
-                // Step 2: Lockstep moves (each move mutates presentation_roots BEFORE AppKit call)
-                for &(src, dst) in &ops.moves {
+                // Step 2: Single batched EffectNone insertion of new + displaced keys
+                if !batch_insert_idxs.is_empty() {
                     {
                         let mut st = self.delegate.ivars().state.borrow_mut();
-                        let moved = st.presentation_roots.remove(src);
-                        st.presentation_roots.insert(dst, moved);
-                    }
-                    unsafe {
-                        self.outline.moveItemAtIndex_inParent_toIndex_inParent(
-                            src as isize,
-                            None,
-                            dst as isize,
-                            None,
-                        );
-                    }
-                }
-
-                // Step 3: Lockstep insertions (ascending index order)
-                if !ops.insert_idxs.is_empty() {
-                    {
-                        let mut st = self.delegate.ivars().state.borrow_mut();
-                        for &idx in &ops.insert_idxs {
+                        for &idx in &batch_insert_idxs {
                             st.presentation_roots.insert(idx, new_flat_keys[idx]);
                         }
                         debug_assert_eq!(st.presentation_roots, new_flat_keys);
                     }
                     let set = objc2_foundation::NSMutableIndexSet::indexSet();
-                    for &idx in &ops.insert_idxs {
+                    for &idx in &batch_insert_idxs {
                         set.addIndex(idx);
                     }
                     unsafe {
@@ -1697,7 +1785,6 @@ impl ProcessTable {
                 }
 
                 self.outline.endUpdates();
-                NSAnimationContext::endGrouping();
 
                 // Prune removed ProcessItems AFTER endUpdates() has finished referencing them!
                 let live_set: HashSet<ProcKey> = new_flat_keys.iter().copied().collect();
@@ -1709,7 +1796,8 @@ impl ProcessTable {
                     }
                 }
 
-                // Unified selection reconciliation WITHOUT selection flash when unchanged!
+                // Unified selection reconciliation inside the same zero-duration transaction
+                // so even a displaced selected row never flashes unselected for a single frame!
                 let surviving_selected: Vec<ProcKey> = selected
                     .into_iter()
                     .filter(|k| live_set.contains(k))
@@ -1721,8 +1809,10 @@ impl ProcessTable {
                     self.delegate.ivars().state.borrow_mut().selected_keys = surviving_selected;
                 }
 
+                NSAnimationContext::endGrouping();
+
                 // Invalidate ONLY visible rows whose exact rendered appearance changed
-                // against the post-update visibleRect!
+                // (and weren't already freshly inserted & marked dirty by `endUpdates()`).
                 let post_vis = self.outline.rowsInRect(self.outline.visibleRect());
                 let dirty_rows = {
                     let mut st = self.delegate.ivars().state.borrow_mut();
@@ -1731,7 +1821,7 @@ impl ProcessTable {
                 let n_rows = self.outline.numberOfRows();
                 let mut invalidated = 0u64;
                 for r in dirty_rows {
-                    if r >= 0 && r < n_rows {
+                    if r >= 0 && r < n_rows && batch_insert_idxs.binary_search(&(r as usize)).is_err() {
                         let rect = self.outline.rectOfRow(r);
                         self.outline.setNeedsDisplayInRect(rect);
                         invalidated += 1;

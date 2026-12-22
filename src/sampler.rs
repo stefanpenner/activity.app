@@ -141,8 +141,9 @@ impl SamplerHandle {
                 let s0 = Arc::new(collector.sample_with_mask(&w_pids, &a_names, mask));
                 publish(&latest_bg, &cb_bg, &wakeup_bg, s0);
 
-                // Wait full 110 ms (accounting for spurious wakeups) before burst sample #1.
-                let burst_deadline = std::time::Instant::now() + Duration::from_millis(110);
+                // Wait 60 ms (> 50 ms MIN_SAMPLE_DT_NS, accounting for spurious wakeups)
+                // so real % CPU is already populated before Frame 1 finishes compositing.
+                let burst_deadline = std::time::Instant::now() + Duration::from_millis(60);
                 {
                     let (lock, cvar) = &*ctrl_bg;
                     let mut g = lock.lock().unwrap();

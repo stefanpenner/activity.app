@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -296,8 +297,40 @@ impl NettopStreamParser {
     }
 }
 
-fn set_cloexec(fd: &OwnedFd) -> bool {
-    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) != -1 }
+/// Opens a PTY master/slave pair with atomic `O_CLOEXEC` on BOTH descriptors so no unrelated
+/// `fork`/`exec` can ever inherit `master` and keep the PTY open after `activity-rs` exits.
+fn open_pty_cloexec() -> Option<(OwnedFd, OwnedFd)> {
+    let master_raw =
+        unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if master_raw < 0 {
+        return None;
+    }
+    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+    if unsafe { libc::grantpt(master.as_raw_fd()) != 0 || libc::unlockpt(master.as_raw_fd()) != 0 }
+    {
+        return None;
+    }
+    let mut name_buf = [0u8; 128];
+    if unsafe {
+        libc::ioctl(
+            master.as_raw_fd(),
+            libc::TIOCPTYGNAME as _,
+            name_buf.as_mut_ptr(),
+        ) != 0
+    } {
+        return None;
+    }
+    let slave_raw = unsafe {
+        libc::open(
+            name_buf.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_raw < 0 {
+        return None;
+    }
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+    Some((master, slave))
 }
 
 pub struct NetStatsAdapter {
@@ -403,33 +436,12 @@ impl NetStatsAdapter {
         self.thread = Some(thread::spawn(move || {
             let now_ns = || timebase.ticks_to_ns_saturating(unsafe { mach_absolute_time() });
 
-            let mut master_raw: libc::c_int = -1;
-            let mut slave_raw: libc::c_int = -1;
-            let pty_ok = unsafe {
-                libc::openpty(
-                    &mut master_raw,
-                    &mut slave_raw,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                ) == 0
+            let Some((master_owned, slave_owned)) = open_pty_cloexec() else {
+                if let Ok(mut g) = shared.lock() {
+                    g.state = HelperState::Failed;
+                }
+                return;
             };
-            if !pty_ok || master_raw < 0 || slave_raw < 0 {
-                if let Ok(mut g) = shared.lock() {
-                    g.state = HelperState::Failed;
-                }
-                return;
-            }
-
-            // Adopt BOTH descriptors into std OwnedFd IMMEDIATELY and verify FD_CLOEXEC!
-            let master_owned = unsafe { OwnedFd::from_raw_fd(master_raw) };
-            let slave_owned = unsafe { OwnedFd::from_raw_fd(slave_raw) };
-            if !set_cloexec(&master_owned) || !set_cloexec(&slave_owned) {
-                if let Ok(mut g) = shared.lock() {
-                    g.state = HelperState::Failed;
-                }
-                return;
-            }
 
             let spawn_res: std::io::Result<Child> = {
                 let mut cmd = Command::new(&program);
@@ -437,6 +449,33 @@ impl NetStatsAdapter {
                     .stdin(Stdio::null())
                     .stdout(Stdio::from(slave_owned))
                     .stderr(Stdio::null());
+                unsafe {
+                    cmd.pre_exec(|| {
+                        // 1. Reset inherited signal handlers to SIG_DFL and unblock SIGHUP/SIGPIPE/
+                        //    SIGTERM/SIGINT so even if the parent was started under `nohup` or
+                        //    LaunchServices with SIGHUP=SIG_IGN/masked, kernel PTY hangup ALWAYS
+                        //    terminates `nettop` instead of leaving a 140%-CPU orphan!
+                        let mut unmask: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut unmask);
+                        for sig in [libc::SIGHUP, libc::SIGPIPE, libc::SIGTERM, libc::SIGINT] {
+                            libc::signal(sig, libc::SIG_DFL);
+                            libc::sigaddset(&mut unmask, sig);
+                        }
+                        libc::sigprocmask(libc::SIG_UNBLOCK, &unmask, std::ptr::null_mut());
+
+                        // 2. Make the child a new session leader and attach the PTY slave (already
+                        //    dup2'd onto STDOUT_FILENO before pre_exec) as its controlling terminal.
+                        //    When `activity-rs` exits OR dies via SIGKILL/crash, XNU closes the
+                        //    PTY master FD and immediately delivers SIGHUP to this process group!
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
                 cmd.spawn()
                 // `cmd` (and parent-side slave Stdio) is dropped IMMEDIATELY here!
             };
@@ -506,8 +545,15 @@ impl NetStatsAdapter {
                 }
             }
 
-            // Worker exclusively closes master, terminates owned Child, and reaps it.
+            // Worker exclusively closes master (triggering kernel PTY SIGHUP), kills the
+            // child's entire process group, and reaps `Child`.
             drop(master_file);
+            let pgid = child.id() as libc::pid_t;
+            if pgid > 0 {
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
 

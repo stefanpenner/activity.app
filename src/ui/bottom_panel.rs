@@ -789,7 +789,23 @@ impl BottomPanel {
     }
 
     pub fn update(&self, snap: &Arc<SystemSnapshot>) {
-        self.root.ivars().state.borrow_mut().snap = Some(Arc::clone(snap));
-        self.root.setNeedsDisplay(true);
+        let tab = {
+            let mut st = self.root.ivars().state.borrow_mut();
+            st.snap = Some(Arc::clone(snap));
+            st.tab
+        };
+        let b = self.root.bounds();
+        let target_w = match tab {
+            TabKind::Disk | TabKind::Network => 590.0,
+            _ => 580.0,
+        };
+        let card_w = (b.size.width - 28.0).clamp(360.0, target_w);
+        let card_x = ((b.size.width - card_w) * 0.5).floor();
+        let card_h = (b.size.height - 27.0).clamp(60.0, 90.0);
+        // Only invalidate the centered card rect (never the static outer margins or top hairline).
+        self.root.setNeedsDisplayInRect(CGRect::new(
+            CGPoint::new(card_x, 14.0),
+            CGSize::new(card_w, card_h),
+        ));
     }
 }
