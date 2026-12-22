@@ -641,6 +641,8 @@ impl InspectorWindow {
         );
         fds_view.setEditable(false);
         fds_view.setSelectable(true);
+        fds_view.setUsesFindBar(true);
+        crate::ui::viewer_theme::style_viewer_canvas(&fds_scroll, &fds_view);
         fds_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(10.5, 0.0)));
         fds_scroll.setDocumentView(Some(&fds_view));
         fds_container.addSubview(&fds_scroll);

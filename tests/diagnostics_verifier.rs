@@ -279,3 +279,75 @@ fn live_zero_root_diagnostics_work_end_to_end() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn syntax_highlighter_utf16_safety_semantics_and_speed() {
+    use activity_core::ui::viewer_theme::{compute_highlight_spans, HighlightKind, TokenStyle};
+
+    let cases: &[(HighlightKind, &str, TokenStyle)] = &[
+        (
+            HighlightKind::UnifiedLogs,
+            "Timestamp Ty Process[PID:TID]\n2026-12-22 07:13:44.123 E  App[123:456] [com.apple.test:cat] 🔥 failed — timeout…\n--- Live tail attached ---\n",
+            TokenStyle::Red,
+        ),
+        (
+            HighlightKind::Sample,
+            "Call graph:\n    + ! : 620 my_hot_fn (in AppKit) + 44 [0x188840c20]\n",
+            TokenStyle::Red,
+        ),
+        (
+            HighlightKind::Memory,
+            "=== MEMORY FOOTPRINT ===\n 7.92 GB   512 MB   176 KB   IOAccelerator\n",
+            TokenStyle::Red,
+        ),
+        (
+            HighlightKind::Codesign,
+            "Authority=Developer ID Application: Example\n<key>com.apple.security.cs.allow-jit</key>\n<true/>\n",
+            TokenStyle::Purple,
+        ),
+        (
+            HighlightKind::ListeningPorts,
+            "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nnode 4321 dev 12u IPv4 0x123 0t0 TCP 127.0.0.1:3000 (LISTEN)\n",
+            TokenStyle::Green,
+        ),
+        (
+            HighlightKind::PowerAndLaunchd,
+            "=== LAUNCHD SERVICES ===\n--- Running ---\n1234\t0\tcom.example.agent\n-\t78\tcom.example.broken\n   PreventUserIdleDisplaySleep 1\n",
+            TokenStyle::Amber,
+        ),
+    ];
+
+    for &(kind, sample, expected_style) in cases {
+        let total_u16 = sample.encode_utf16().count();
+        let spans = compute_highlight_spans(kind, sample);
+        assert!(!spans.is_empty(), "expected highlight spans for {kind:?}");
+        assert!(
+            spans.iter().any(|s| s.style == expected_style),
+            "expected {expected_style:?} span for {kind:?}, got {spans:?}"
+        );
+        for sp in &spans {
+            assert!(
+                sp.utf16_start + sp.utf16_len <= total_u16,
+                "UTF-16 range out of bounds for {kind:?}: {sp:?} > {total_u16}"
+            );
+        }
+    }
+
+    // Performance budget: 5,000 log lines (~450 KB) tokenized in well under 25 ms
+    let mut big = String::with_capacity(480_000);
+    for i in 0..5_000 {
+        if i % 20 == 0 {
+            big.push_str("2026-12-22 07:13:44.123 E  WindowServer[312:9901] [com.apple.SkyLight:gpu] frame drop detected\n");
+        } else {
+            big.push_str("2026-12-22 07:13:44.124 Df activity-rs[94349:1024] [com.apple.AppKit:layout] update tick completed\n");
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let big_spans = compute_highlight_spans(HighlightKind::UnifiedLogs, &big);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(!big_spans.is_empty());
+    assert!(
+        elapsed_ms < 25.0,
+        "syntax highlighter too slow on 5,000 log lines: {elapsed_ms:.2} ms"
+    );
+}

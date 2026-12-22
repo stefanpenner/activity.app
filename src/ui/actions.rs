@@ -19,6 +19,9 @@ use crate::sys::inspector::{
     strip_ansi_escapes, DiagnosticKind, LogStreamHandle,
 };
 use crate::tcb::identity::{verified_signal, verify_mach_incarnation, ProcKey, SignalError};
+use crate::ui::viewer_theme::{
+    append_styled_chunk, set_styled_document, style_viewer_canvas, HighlightKind,
+};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly, Message};
@@ -259,6 +262,19 @@ enum DiagnosticViewerMode {
 }
 
 impl DiagnosticViewerMode {
+    fn highlight_kind(&self) -> HighlightKind {
+        match self {
+            Self::Sample(_) => HighlightKind::Sample,
+            Self::FootprintVmmap(_) | Self::HeapSummary(_) => HighlightKind::Memory,
+            Self::RecentLogs(_) => HighlightKind::UnifiedLogs,
+            Self::Codesign(_) => HighlightKind::Codesign,
+            Self::ListeningPorts => HighlightKind::ListeningPorts,
+            Self::PowerAssertions | Self::NetworkQuality | Self::LaunchctlServices => {
+                HighlightKind::PowerAndLaunchd
+            }
+        }
+    }
+
     fn window_title(&self, name: &str) -> String {
         match self {
             Self::Sample(k) => format!("Sample of {name} ({})", k.pid()),
@@ -395,7 +411,7 @@ define_class!(
             let Some(tv) = tv_opt else { return };
             let mode = self.ivars().mode.clone();
             let generation = self.ivars().latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            tv.setString(&NSString::from_str(&mode.loading_message(&self.ivars().name)));
+            set_styled_document(&tv, mode.highlight_kind(), &mode.loading_message(&self.ivars().name));
             spawn_diagnostic_into_textview(tv, mode, generation, Arc::clone(&self.ivars().latest_gen));
         }
 
@@ -521,8 +537,7 @@ fn append_text_smart_scroll(tv: &NSTextView, sv: &NSScrollView, chunk: &str) {
             &NSString::from_str("… (older log lines trimmed) …\n"),
         );
     }
-    let end_len = tv.string().length();
-    tv.replaceCharactersInRange_withString(NSRange::new(end_len, 0), &NSString::from_str(chunk));
+    append_styled_chunk(tv, HighlightKind::UnifiedLogs, chunk);
     if at_bottom {
         let new_len = tv.string().length();
         tv.scrollRangeToVisible(NSRange::new(new_len, 0));
@@ -560,7 +575,7 @@ fn dispatch_log_chunk_to_main(
                 return;
             }
             if msg.replace_all {
-                tv.setString(&NSString::from_str(&msg.chunk));
+                set_styled_document(&tv, HighlightKind::UnifiedLogs, &msg.chunk);
                 let new_len = tv.string().length();
                 tv.scrollRangeToVisible(NSRange::new(new_len, 0));
             } else {
@@ -805,10 +820,12 @@ fn spawn_diagnostic_into_textview(
     latest_gen: Arc<AtomicU64>,
 ) {
     let tv_raw = Retained::into_raw(text_view) as usize;
+    let kind = mode.highlight_kind();
     std::thread::spawn(move || {
         let output = mode.run_blocking();
         struct SampleDone {
             tv_raw: usize,
+            kind: HighlightKind,
             generation: u64,
             latest_gen: Arc<AtomicU64>,
             text: String,
@@ -819,7 +836,7 @@ fn spawn_diagnostic_into_textview(
                 let tv: Retained<NSTextView> =
                     unsafe { Retained::from_raw(done.tv_raw as *mut NSTextView).unwrap() };
                 if done.generation == done.latest_gen.load(Ordering::Acquire) {
-                    tv.setString(&NSString::from_str(&done.text));
+                    set_styled_document(&tv, done.kind, &done.text);
                 }
             });
         }
@@ -833,6 +850,7 @@ fn spawn_diagnostic_into_textview(
         }
         let boxed = Box::new(SampleDone {
             tv_raw,
+            kind,
             generation,
             latest_gen,
             text: output,
@@ -1135,8 +1153,8 @@ fn open_diagnostic_viewer(
     text_view.setEditable(false);
     text_view.setSelectable(true);
     text_view.setUsesFindBar(true);
-    text_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
-    text_view.setString(&NSString::from_str(&mode.loading_message(name)));
+    style_viewer_canvas(&scroll, &text_view);
+    set_styled_document(&text_view, mode.highlight_kind(), &mode.loading_message(name));
     scroll.setDocumentView(Some(&text_view));
     root.addSubview(&scroll);
 

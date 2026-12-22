@@ -11,6 +11,7 @@ pub mod prefs;
 pub mod process_table;
 pub mod table_policy;
 pub mod updater;
+pub mod viewer_theme;
 
 /// Configures a small fixed-size opaque/non-HDR `NSView` layer to use an 8-bit `RGBA8`
 /// (`kCAContentsFormatRGBA8Uint`) backing store and `OnSetNeedsDisplay` redraw policy

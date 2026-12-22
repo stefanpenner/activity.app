@@ -2,6 +2,11 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.6] - 2026-12-22
+
+### Added
+- **Fast Adaptive Syntax Highlighting & Editor Theme**: Added a zero-regex single-pass semantic syntax highlighter (`src/ui/viewer_theme.rs`) with an adaptive dark (`#18191D`) / light (`#FAFAFC`) padded canvas, `SF Mono 11.5pt` with `1.24×` line height, and domain-specific coloring across all diagnostic output windows (Unified Logs Live Tail, Sample, Memory Footprint & VM Map, Heap, Code Signature & Entitlements XML, Listening Ports, Power Assertions, Network Quality, and LaunchAgents) plus themed Open Files & Ports in the Process Inspector.
+
 ## [0.1.5] - 2026-12-21
 
 ### Added
