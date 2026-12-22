@@ -9,7 +9,7 @@
 
 use crate::model::{ColumnId, DockIconMode, SystemSnapshot, TabKind, UpdateInterval};
 use crate::sampler::{MainCallbackGate, SamplerHandle};
-use crate::sys::inspector::{is_xctrace_available, DiagnosticKind};
+use crate::sys::inspector::{is_xctrace_available, DiagnosticKind, InstrumentsTemplate};
 use crate::tcb::view_state::FreezeToken;
 use crate::ui::actions::{
     capture_memgraph_for_target, confirm_and_quit_targets, copy_string_to_pasteboard,
@@ -620,11 +620,14 @@ define_class!(
         }
 
         #[unsafe(method(contextInstruments:))]
-        fn action_ctx_instruments(&self, _sender: Option<&AnyObject>) {
+        fn action_ctx_instruments(&self, sender: Option<&NSMenuItem>) {
             let mtm = MainThreadMarker::from(self);
             if self.ivars().state.borrow().headless_fuzz {
                 return;
             }
+            let template = sender
+                .and_then(|mi| InstrumentsTemplate::from_tag(mi.tag()))
+                .unwrap_or(InstrumentsTemplate::TimeProfiler);
             let targets = {
                 let st = self.ivars().state.borrow();
                 st.table
@@ -633,7 +636,7 @@ define_class!(
                     .unwrap_or_default()
             };
             if let Some(t) = targets.first() {
-                record_instruments_for_target(mtm, t.key, &t.name);
+                record_instruments_for_target(mtm, t.key, &t.name, template);
             }
         }
 
@@ -807,11 +810,14 @@ define_class!(
         }
 
         #[unsafe(method(menuInstrumentsSelected:))]
-        fn action_menu_instruments(&self, _sender: Option<&AnyObject>) {
+        fn action_menu_instruments(&self, sender: Option<&NSMenuItem>) {
             let mtm = MainThreadMarker::from(self);
             if self.ivars().state.borrow().headless_fuzz {
                 return;
             }
+            let template = sender
+                .and_then(|mi| InstrumentsTemplate::from_tag(mi.tag()))
+                .unwrap_or(InstrumentsTemplate::TimeProfiler);
             let targets = {
                 let st = self.ivars().state.borrow();
                 st.table
@@ -820,7 +826,7 @@ define_class!(
                     .unwrap_or_default()
             };
             if let Some(t) = targets.first() {
-                record_instruments_for_target(mtm, t.key, &t.name);
+                record_instruments_for_target(mtm, t.key, &t.name, template);
             }
         }
 
@@ -1712,7 +1718,22 @@ impl AppController {
         add_to(&mem_sub, "Capture Memory Graph (.memgraph)…", sel!(menuCaptureMemgraph:));
         add_submenu(&actions_menu, "Memory", &mem_sub);
         if is_xctrace_available() {
-            add_to(&actions_menu, "Record in Instruments (5s)…", sel!(menuInstrumentsSelected:));
+            let inst_sub =
+                NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Profile in Instruments"));
+            for &tpl in InstrumentsTemplate::ALL {
+                let mi = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &NSString::from_str(&tpl.menu_label()),
+                        Some(sel!(menuInstrumentsSelected:)),
+                        &NSString::from_str(""),
+                    )
+                };
+                mi.setTag(tpl.tag());
+                unsafe { mi.setTarget(Some(owner)) };
+                inst_sub.addItem(&mi);
+            }
+            add_submenu(&actions_menu, "Profile in Instruments", &inst_sub);
         }
         add_to(&actions_menu, "Send Signal to Process…", sel!(menuSendSignal:));
         add_to(&actions_menu, "Show in Finder", sel!(menuRevealSelected:));
@@ -2144,7 +2165,29 @@ impl AppController {
         view_mem_item.setSubmenu(Some(&view_mem_sub));
         view_menu.addItem(&view_mem_item);
         if is_xctrace_available() {
-            mk_item(&view_menu, "Record in Instruments (5s)…", sel!(menuInstrumentsSelected:), "", None, 0, Some(owner));
+            let view_inst_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str("Profile in Instruments"),
+                    None,
+                    &NSString::from_str(""),
+                )
+            };
+            let view_inst_sub =
+                NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Profile in Instruments"));
+            for &tpl in InstrumentsTemplate::ALL {
+                mk_item(
+                    &view_inst_sub,
+                    &tpl.menu_label(),
+                    sel!(menuInstrumentsSelected:),
+                    "",
+                    None,
+                    tpl.tag(),
+                    Some(owner),
+                );
+            }
+            view_inst_item.setSubmenu(Some(&view_inst_sub));
+            view_menu.addItem(&view_inst_item);
         }
         view_menu.addItem(&NSMenuItem::separatorItem(mtm));
         let view_sys_item = unsafe {

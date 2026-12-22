@@ -27,6 +27,7 @@ pub enum HighlightKind {
     Codesign,
     ListeningPorts,
     PowerAndLaunchd,
+    OpenFiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +122,9 @@ pub fn compute_highlight_spans(kind: HighlightKind, text: &str) -> Vec<Highlight
                 }
                 HighlightKind::PowerAndLaunchd => {
                     highlight_power_launchd_line(&mut spans, line, is_ascii, u16_cursor);
+                }
+                HighlightKind::OpenFiles => {
+                    highlight_open_files_line(&mut spans, line, is_ascii, u16_cursor);
                 }
             }
         }
@@ -537,6 +541,59 @@ fn highlight_power_launchd_line(
                     TokenStyle::BoldBase
                 };
                 push_span(out, line, ascii, u0, colon + 1, line.len(), st);
+            }
+        }
+    }
+}
+
+fn highlight_open_files_line(
+    out: &mut Vec<HighlightSpan>,
+    line: &str,
+    ascii: bool,
+    u0: usize,
+) {
+    // Format: `{:>6}  {detail}` (e.g., `   txt  /usr/bin/foo`, `    12  tcp 127.0.0.1:8080 (LISTEN)`)
+    if line.starts_with("Open files and ports unavailable") || line.starts_with("No open files") {
+        push_span(out, line, ascii, u0, 0, line.len(), TokenStyle::Muted);
+        return;
+    }
+    if line.len() < 8 {
+        return;
+    }
+    // Left 6-char FD/kind badge
+    let badge = line[..6].trim();
+    let badge_style = match badge {
+        "cwd" | "txt" => TokenStyle::Purple,
+        _ => TokenStyle::Accent,
+    };
+    push_span(out, line, ascii, u0, 0, 6, badge_style);
+
+    let detail = &line[8..];
+    if detail.contains("LISTEN") {
+        if let Some(pos) = detail.find("LISTEN") {
+            let abs = 8 + pos;
+            push_span(out, line, ascii, u0, 8, abs, TokenStyle::Amber);
+            push_span(out, line, ascii, u0, abs, line.len(), TokenStyle::Green);
+        } else {
+            push_span(out, line, ascii, u0, 8, line.len(), TokenStyle::Green);
+        }
+        return;
+    }
+    if detail.starts_with("tcp") || detail.starts_with("udp") || detail.contains("->") {
+        push_span(out, line, ascii, u0, 8, line.len(), TokenStyle::Amber);
+        return;
+    }
+    if detail.starts_with("unix ") || detail.starts_with("pipe") || detail.starts_with("kqueue") {
+        push_span(out, line, ascii, u0, 8, line.len(), TokenStyle::Purple);
+        return;
+    }
+    // Filesystem paths: dim directory prefix, crisp basename!
+    if detail.starts_with('/') {
+        if let Some(slash) = detail.rfind('/') {
+            let split = 8 + slash + 1;
+            push_span(out, line, ascii, u0, 8, split, TokenStyle::Muted);
+            if split < line.len() {
+                push_span(out, line, ascii, u0, split, line.len(), TokenStyle::BoldBase);
             }
         }
     }

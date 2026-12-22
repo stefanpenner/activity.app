@@ -8,11 +8,12 @@
 
 use activity_core::sys::inspector::{
     build_log_stream_args, build_privileged_diagnostic_spec, build_privileged_osascript_args,
-    build_xctrace_record_args, is_osascript_user_canceled, run_codesign_entitlements_command,
-    run_footprint_vmmap_command, run_heap_summary_command, run_launchctl_services_command,
-    run_listening_ports_command, run_memgraph_capture_command, run_power_assertions_command,
-    run_recent_logs_command, run_sample_command, sanitize_filename_component, strip_ansi_escapes,
-    DiagnosticKind, LogStreamHandle,
+    build_xctrace_record_args, is_osascript_user_canceled, is_xctrace_available,
+    run_codesign_entitlements_command, run_footprint_vmmap_command, run_heap_summary_command,
+    run_launchctl_services_command, run_listening_ports_command, run_memgraph_capture_command,
+    run_power_assertions_command, run_recent_logs_command, run_sample_command,
+    sanitize_filename_component, strip_ansi_escapes, DiagnosticKind, InstrumentsTemplate,
+    LogStreamHandle,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -51,22 +52,43 @@ fn all_diagnostic_binaries_exist_and_specs_use_valid_macos_flags() {
         assert_executable(bin);
     }
 
-    let xc = build_xctrace_record_args(1234, Path::new("/tmp/test.trace")).expect("xctrace args");
-    assert_eq!(
-        xc,
-        vec![
-            "record",
-            "--template",
-            "Time Profiler",
-            "--attach",
-            "1234",
-            "--time-limit",
-            "5s",
-            "--output",
-            "/tmp/test.trace",
-            "--quiet",
-        ]
-    );
+    let installed_templates = if is_xctrace_available() {
+        Command::new("/usr/bin/xctrace")
+            .args(["list", "templates"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    } else {
+        None
+    };
+
+    for &tpl in InstrumentsTemplate::ALL {
+        assert_eq!(InstrumentsTemplate::from_tag(tpl.tag()), Some(tpl));
+        let xc = build_xctrace_record_args(1234, tpl, Path::new("/private/tmp/test.trace"))
+            .expect("xctrace args");
+        assert_eq!(
+            xc,
+            vec![
+                "record",
+                "--template",
+                tpl.template_name(),
+                "--attach",
+                "1234",
+                "--time-limit",
+                tpl.duration_flag(),
+                "--output",
+                "/private/tmp/test.trace",
+                "--quiet",
+            ]
+        );
+        if let Some(ref list) = installed_templates {
+            assert!(
+                list.lines().any(|l| l.trim() == tpl.template_name()),
+                "Instruments template {:?} missing from `xctrace list templates`!",
+                tpl.template_name()
+            );
+        }
+    }
 
     let spin = build_privileged_diagnostic_spec(DiagnosticKind::Spindump, 1700000001);
     assert_eq!(spin.binary_path, "/usr/sbin/spindump");
@@ -314,6 +336,11 @@ fn syntax_highlighter_utf16_safety_semantics_and_speed() {
             HighlightKind::PowerAndLaunchd,
             "=== LAUNCHD SERVICES ===\n--- Running ---\n1234\t0\tcom.example.agent\n-\t78\tcom.example.broken\n   PreventUserIdleDisplaySleep 1\n",
             TokenStyle::Amber,
+        ),
+        (
+            HighlightKind::OpenFiles,
+            "   txt  /Applications/Activity.app/Contents/MacOS/activity-rs\n    12  tcp 127.0.0.1:8080 (LISTEN)\n    14  unix /var/run/syslog\n",
+            TokenStyle::Green,
         ),
     ];
 

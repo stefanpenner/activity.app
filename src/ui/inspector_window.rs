@@ -916,7 +916,11 @@ impl InspectorWindow {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        self.fds_view.setString(&NSString::from_str(&text));
+        crate::ui::viewer_theme::set_styled_document(
+            &self.fds_view,
+            crate::ui::viewer_theme::HighlightKind::OpenFiles,
+            &text,
+        );
     }
 
     pub fn copy_visible_fds(&self) {

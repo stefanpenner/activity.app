@@ -2,6 +2,12 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.7] - 2026-12-22
+
+### Added
+- **`Profile in Instruments ▸` submenu**: Upgraded Instruments profiling across Actions (`•••`), View, and row context menus to a 7-template submenu (`Time Profiler`, `Allocations`, `Leaks`, `Metal System Trace`, `System Trace`, `Animation Hitches`, `Swift Concurrency`), all contract-verified against `xctrace list templates`.
+- **Syntax-highlighted Process Inspector Open Files & Ports**: Added `HighlightKind::OpenFiles` semantic highlighting (`LISTEN` sockets, TCP/UDP addresses, unix pipes, FD badges, and dimmed-directory/bold-basename paths) inside the Process Inspector's Open Files & Ports tab.
+
 ## [0.1.6] - 2026-12-22
 
 ### Added

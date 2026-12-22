@@ -1263,7 +1263,31 @@ impl ProcessTable {
         mem_item.setSubmenu(Some(&mem_sub));
         menu.addItem(&mem_item);
         if crate::sys::inspector::is_xctrace_available() {
-            add_to(&menu, "Record in Instruments (5s)…", sel!(contextInstruments:));
+            let inst_sub =
+                NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Profile in Instruments"));
+            for &tpl in crate::sys::inspector::InstrumentsTemplate::ALL {
+                let mi = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &NSString::from_str(&tpl.menu_label()),
+                        Some(sel!(contextInstruments:)),
+                        &NSString::from_str(""),
+                    )
+                };
+                mi.setTag(tpl.tag());
+                unsafe { mi.setTarget(Some(controller_target)) };
+                inst_sub.addItem(&mi);
+            }
+            let inst_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str("Profile in Instruments"),
+                    None,
+                    &NSString::from_str(""),
+                )
+            };
+            inst_item.setSubmenu(Some(&inst_sub));
+            menu.addItem(&inst_item);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_to(&menu, "Quit / Force Quit…", sel!(contextQuit:));

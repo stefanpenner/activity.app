@@ -649,6 +649,81 @@ pub fn run_launchctl_services_command() -> String {
     }
 }
 
+/// Curated Xcode Instruments templates verified on macOS 27 / Xcode 27 `xctrace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstrumentsTemplate {
+    TimeProfiler,
+    Allocations,
+    Leaks,
+    MetalSystemTrace,
+    SystemTrace,
+    AnimationHitches,
+    SwiftConcurrency,
+}
+
+impl InstrumentsTemplate {
+    pub const ALL: &'static [Self] = &[
+        Self::TimeProfiler,
+        Self::Allocations,
+        Self::Leaks,
+        Self::MetalSystemTrace,
+        Self::SystemTrace,
+        Self::AnimationHitches,
+        Self::SwiftConcurrency,
+    ];
+
+    pub fn from_tag(tag: isize) -> Option<Self> {
+        Self::ALL.get(tag as usize).copied()
+    }
+
+    pub fn tag(self) -> isize {
+        match self {
+            Self::TimeProfiler => 0,
+            Self::Allocations => 1,
+            Self::Leaks => 2,
+            Self::MetalSystemTrace => 3,
+            Self::SystemTrace => 4,
+            Self::AnimationHitches => 5,
+            Self::SwiftConcurrency => 6,
+        }
+    }
+
+    pub fn template_name(self) -> &'static str {
+        match self {
+            Self::TimeProfiler => "Time Profiler",
+            Self::Allocations => "Allocations",
+            Self::Leaks => "Leaks",
+            Self::MetalSystemTrace => "Metal System Trace",
+            Self::SystemTrace => "System Trace",
+            Self::AnimationHitches => "Animation Hitches",
+            Self::SwiftConcurrency => "Swift Concurrency",
+        }
+    }
+
+    pub fn duration_flag(self) -> &'static str {
+        match self {
+            Self::MetalSystemTrace | Self::SystemTrace => "5s",
+            _ => "10s",
+        }
+    }
+
+    pub fn menu_label(self) -> String {
+        format!("{} ({})…", self.template_name(), self.duration_flag())
+    }
+
+    pub fn file_slug(self) -> &'static str {
+        match self {
+            Self::TimeProfiler => "time-profiler",
+            Self::Allocations => "allocations",
+            Self::Leaks => "leaks",
+            Self::MetalSystemTrace => "metal-trace",
+            Self::SystemTrace => "system-trace",
+            Self::AnimationHitches => "hitches",
+            Self::SwiftConcurrency => "swift-concurrency",
+        }
+    }
+}
+
 /// Returns true if Apple's `xctrace` (Xcode / Instruments CLI) is installed and ready.
 pub fn is_xctrace_available() -> bool {
     std::path::Path::new("/usr/bin/xctrace").exists()
@@ -656,31 +731,36 @@ pub fn is_xctrace_available() -> bool {
             .exists()
 }
 
-/// Builds verified `/usr/bin/xctrace record` arguments for a 5-second Time Profiler trace.
-pub fn build_xctrace_record_args(pid: i32, out_path: &std::path::Path) -> Result<Vec<String>, &'static str> {
+/// Builds verified `/usr/bin/xctrace record` arguments for the chosen Instruments template.
+pub fn build_xctrace_record_args(
+    pid: i32,
+    template: InstrumentsTemplate,
+    out_path: &std::path::Path,
+) -> Result<Vec<String>, &'static str> {
     let out_str = out_path
         .to_str()
         .ok_or("Trace output path is not valid UTF-8.")?;
     Ok(vec![
         "record".to_string(),
         "--template".to_string(),
-        "Time Profiler".to_string(),
+        template.template_name().to_string(),
         "--attach".to_string(),
         pid.to_string(),
         "--time-limit".to_string(),
-        "5s".to_string(),
+        template.duration_flag().to_string(),
         "--output".to_string(),
         out_str.to_string(),
         "--quiet".to_string(),
     ])
 }
 
-/// Records a 5-second Time Profiler `.trace` bundle via `/usr/bin/xctrace`.
-pub fn run_xctrace_time_profiler_command(
+/// Records a `.trace` bundle for the chosen Instruments template via `/usr/bin/xctrace`.
+pub fn run_xctrace_profile_command(
     pid: i32,
+    template: InstrumentsTemplate,
     out_path: &std::path::Path,
 ) -> Result<(), String> {
-    let args = build_xctrace_record_args(pid, out_path).map_err(|e| e.to_string())?;
+    let args = build_xctrace_record_args(pid, template, out_path).map_err(|e| e.to_string())?;
     let output = Command::new("/usr/bin/xctrace")
         .args(&args)
         .output()

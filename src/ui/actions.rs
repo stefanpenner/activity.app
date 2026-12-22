@@ -15,8 +15,8 @@ use crate::sys::inspector::{
     run_codesign_entitlements_command, run_footprint_vmmap_command, run_heap_summary_command,
     run_launchctl_services_command, run_listening_ports_command, run_memgraph_capture_command,
     run_network_quality_command, run_power_assertions_command, run_recent_logs_command,
-    run_sample_command, run_xctrace_time_profiler_command, sanitize_filename_component,
-    strip_ansi_escapes, DiagnosticKind, LogStreamHandle,
+    run_sample_command, run_xctrace_profile_command, sanitize_filename_component,
+    strip_ansi_escapes, DiagnosticKind, InstrumentsTemplate, LogStreamHandle,
 };
 use crate::tcb::identity::{verified_signal, verify_mach_incarnation, ProcKey, SignalError};
 use crate::ui::viewer_theme::{
@@ -1017,24 +1017,35 @@ pub fn open_launchctl_viewer(mtm: MainThreadMarker) -> SampleViewerWindow {
     open_diagnostic_viewer(mtm, DiagnosticViewerMode::LaunchctlServices, "System")
 }
 
-/// Records a 5-second Time Profiler `.trace` via `/usr/bin/xctrace` and opens it in Instruments.
-pub fn record_instruments_for_target(mtm: MainThreadMarker, key: ProcKey, name: &str) {
+/// Records a `.trace` using the chosen Xcode Instruments template via `/usr/bin/xctrace`
+/// and opens it directly in Instruments.
+pub fn record_instruments_for_target(
+    mtm: MainThreadMarker,
+    key: ProcKey,
+    name: &str,
+    template: InstrumentsTemplate,
+) {
     let safe_name = sanitize_filename_component(name);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let out_path = std::path::PathBuf::from(format!(
-        "/private/tmp/Activity-{safe_name}-{}-{ts}.trace",
+        "/private/tmp/Activity-{safe_name}-{}-{}-{ts}.trace",
+        template.file_slug(),
         key.pid()
     ));
 
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(&format!(
-        "Record 5s Time Profiler for “{name}”?"
+        "Record {} ({}) for “{name}”?",
+        template.template_name(),
+        template.duration_flag()
     )));
     alert.setInformativeText(&NSString::from_str(&format!(
-        "Runs /usr/bin/xctrace Time Profiler for 5 seconds, saves {}, and opens it in Instruments.",
+        "Runs /usr/bin/xctrace ({}) for {}, saves {}, and opens it in Instruments.",
+        template.template_name(),
+        template.duration_flag(),
         out_path.display()
     )));
     alert.addButtonWithTitle(&NSString::from_str("Record"));
@@ -1044,13 +1055,14 @@ pub fn record_instruments_for_target(mtm: MainThreadMarker, key: ProcKey, name: 
     }
 
     let proc_name = name.to_string();
+    let tpl_name = template.template_name();
     std::thread::spawn(move || {
         let res = match verify_sample_target(key) {
-            Ok(pid) => run_xctrace_time_profiler_command(pid, &out_path).map(|()| out_path),
+            Ok(pid) => run_xctrace_profile_command(pid, template, &out_path).map(|()| out_path),
             Err(msg) => Err(msg.to_string()),
         };
         dispatch_diagnostic_open_or_reveal(
-            format!("Instruments Capture Failed ({proc_name})"),
+            format!("Instruments {tpl_name} Failed ({proc_name})"),
             res,
         );
     });
