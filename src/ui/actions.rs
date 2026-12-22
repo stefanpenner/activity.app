@@ -16,25 +16,30 @@ use crate::sys::inspector::{
     run_launchctl_services_command, run_listening_ports_command, run_memgraph_capture_command,
     run_network_quality_command, run_power_assertions_command, run_recent_logs_command,
     run_sample_command, run_xctrace_time_profiler_command, sanitize_filename_component,
-    strip_ansi_escapes, DiagnosticKind,
+    strip_ansi_escapes, DiagnosticKind, LogStreamHandle,
 };
 use crate::tcb::identity::{verified_signal, verify_mach_incarnation, ProcKey, SignalError};
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
+use objc2::runtime::ProtocolObject;
+use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
-    NSBackingStoreType, NSBezelStyle, NSButton, NSFont, NSModalResponseOK, NSPanel, NSPopUpButton,
-    NSRunningApplication, NSSavePanel, NSScrollView, NSTextView, NSView, NSWindow,
-    NSWindowStyleMask, NSWorkspace,
+    NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSFocusRingType, NSFont,
+    NSFontWeightSemibold, NSLineBreakMode, NSModalResponseOK, NSPanel, NSPopUpButton,
+    NSRunningApplication, NSSavePanel, NSScrollView, NSTextAlignment, NSTextField, NSTextView,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSRect, NSSize, NSString, NSURL};
-use std::cell::RefCell;
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSRange, NSRect,
+    NSSize, NSString, NSURL,
+};
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
 };
 
 /// Immutable target captured at action initiation (never re-resolved by PID/selection later).
@@ -259,7 +264,7 @@ impl DiagnosticViewerMode {
             Self::Sample(k) => format!("Sample of {name} ({})", k.pid()),
             Self::FootprintVmmap(k) => format!("Memory Footprint & VM Map — {name} ({})", k.pid()),
             Self::HeapSummary(k) => format!("Heap Allocations — {name} ({})", k.pid()),
-            Self::RecentLogs(k) => format!("Unified Logs (Last 5m) — {name} ({})", k.pid()),
+            Self::RecentLogs(k) => format!("Unified Logs (Live Tail) — {name} ({})", k.pid()),
             Self::Codesign(_) => format!("Code Signature & Entitlements — {name}"),
             Self::ListeningPorts => "Listening Network Ports".to_string(),
             Self::PowerAssertions => "Power Assertions & Sleep Blockers".to_string(),
@@ -294,7 +299,7 @@ impl DiagnosticViewerMode {
                 k.pid()
             ),
             Self::RecentLogs(k) => format!(
-                "Querying macOS Unified Logs (last 5 minutes) for {name} (PID {})…",
+                "Loading last 5m of macOS Unified Logs and attaching live stream for {name} (PID {})…",
                 k.pid()
             ),
             Self::Codesign(p) => format!("Inspecting code signature & entitlements for {p}…"),
@@ -333,7 +338,13 @@ pub struct SampleViewerHandlerIvars {
     mode: DiagnosticViewerMode,
     name: String,
     latest_gen: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    paused: Cell<bool>,
+    live_stream: Arc<Mutex<Option<LogStreamHandle>>>,
+    scroll_view: RefCell<Option<Retained<NSScrollView>>>,
     text_view: RefCell<Option<Retained<NSTextView>>>,
+    pause_btn: RefCell<Option<Retained<NSButton>>>,
+    status_lbl: RefCell<Option<Retained<NSTextField>>>,
 }
 
 define_class!(
@@ -341,6 +352,15 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[ivars = SampleViewerHandlerIvars]
     pub struct SampleViewerHandler;
+
+    unsafe impl NSObjectProtocol for SampleViewerHandler {}
+
+    unsafe impl NSWindowDelegate for SampleViewerHandler {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _note: &NSNotification) {
+            self.stop_live_stream();
+        }
+    }
 
     impl SampleViewerHandler {
         #[unsafe(method(copySample:))]
@@ -378,25 +398,383 @@ define_class!(
             tv.setString(&NSString::from_str(&mode.loading_message(&self.ivars().name)));
             spawn_diagnostic_into_textview(tv, mode, generation, Arc::clone(&self.ivars().latest_gen));
         }
+
+        #[unsafe(method(toggleTailPause:))]
+        fn toggle_tail_pause(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            let DiagnosticViewerMode::RecentLogs(key) = self.ivars().mode else {
+                return;
+            };
+            let now_paused = !self.ivars().paused.get();
+            self.ivars().paused.set(now_paused);
+            if now_paused {
+                self.ivars().latest_gen.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut guard) = self.ivars().live_stream.lock() {
+                    if let Some(h) = guard.take() {
+                        h.stop();
+                    }
+                }
+                if let Some(ref b) = *self.ivars().pause_btn.borrow() {
+                    b.setTitle(&NSString::from_str("Resume Tail"));
+                }
+                if let Some(ref l) = *self.ivars().status_lbl.borrow() {
+                    l.setStringValue(&NSString::from_str("Paused"));
+                    l.setTextColor(Some(&NSColor::secondaryLabelColor()));
+                }
+            } else {
+                let Some(tv) = self.ivars().text_view.borrow().clone() else {
+                    return;
+                };
+                let Some(sv) = self.ivars().scroll_view.borrow().clone() else {
+                    return;
+                };
+                let generation = self.ivars().latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some(ref b) = *self.ivars().pause_btn.borrow() {
+                    b.setTitle(&NSString::from_str("Pause Tail"));
+                }
+                if let Some(ref l) = *self.ivars().status_lbl.borrow() {
+                    l.setStringValue(&NSString::from_str("● Live"));
+                    l.setTextColor(Some(&NSColor::systemGreenColor()));
+                }
+                append_text_smart_scroll(
+                    &tv,
+                    &sv,
+                    "\n--- Resumed live tail ---\n",
+                );
+                start_live_log_stream_only(
+                    key.pid(),
+                    tv,
+                    sv,
+                    generation,
+                    Arc::clone(&self.ivars().latest_gen),
+                    Arc::clone(&self.ivars().alive),
+                    Arc::clone(&self.ivars().live_stream),
+                );
+            }
+        }
+
+        #[unsafe(method(clearLogs:))]
+        fn clear_logs(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            if let Some(ref tv) = *self.ivars().text_view.borrow() {
+                tv.setString(&NSString::from_str(""));
+            }
+        }
     }
 );
 
 impl SampleViewerHandler {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mtm: MainThreadMarker,
         mode: DiagnosticViewerMode,
         name: String,
         latest_gen: Arc<AtomicU64>,
+        alive: Arc<AtomicBool>,
+        live_stream: Arc<Mutex<Option<LogStreamHandle>>>,
+        sv: Retained<NSScrollView>,
         tv: Retained<NSTextView>,
+        pause_btn: Option<Retained<NSButton>>,
+        status_lbl: Option<Retained<NSTextField>>,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(SampleViewerHandlerIvars {
             mode,
             name,
             latest_gen,
+            alive,
+            paused: Cell::new(false),
+            live_stream,
+            scroll_view: RefCell::new(Some(sv)),
             text_view: RefCell::new(Some(tv)),
+            pause_btn: RefCell::new(pause_btn),
+            status_lbl: RefCell::new(status_lbl),
         });
         unsafe { msg_send![super(this), init] }
     }
+
+    pub(crate) fn stop_live_stream(&self) {
+        self.ivars().alive.store(false, Ordering::Release);
+        self.ivars().latest_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.ivars().live_stream.lock() {
+            if let Some(h) = guard.take() {
+                h.stop();
+            }
+        }
+    }
+}
+
+const MAX_LOG_UTF16_CHARS: usize = 1_500_000;
+const TRIM_LOG_UTF16_CHARS: usize = 300_000;
+
+fn append_text_smart_scroll(tv: &NSTextView, sv: &NSScrollView, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    let vis = sv.documentVisibleRect();
+    let doc_b = tv.bounds();
+    let at_bottom =
+        doc_b.size.height <= vis.size.height + 28.0 || (vis.origin.y + vis.size.height) >= doc_b.size.height - 28.0;
+
+    let cur_len = tv.string().length();
+    if cur_len > MAX_LOG_UTF16_CHARS {
+        let trim_len = TRIM_LOG_UTF16_CHARS.min(cur_len);
+        tv.replaceCharactersInRange_withString(
+            NSRange::new(0, trim_len),
+            &NSString::from_str("… (older log lines trimmed) …\n"),
+        );
+    }
+    let end_len = tv.string().length();
+    tv.replaceCharactersInRange_withString(NSRange::new(end_len, 0), &NSString::from_str(chunk));
+    if at_bottom {
+        let new_len = tv.string().length();
+        tv.scrollRangeToVisible(NSRange::new(new_len, 0));
+    }
+}
+
+fn dispatch_log_chunk_to_main(
+    tv_raw: usize,
+    sv_raw: usize,
+    generation: u64,
+    latest_gen: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    replace_all: bool,
+    chunk: String,
+) {
+    struct LogChunk {
+        tv_raw: usize,
+        sv_raw: usize,
+        generation: u64,
+        latest_gen: Arc<AtomicU64>,
+        alive: Arc<AtomicBool>,
+        replace_all: bool,
+        chunk: String,
+    }
+    extern "C" fn apply_log_chunk(ctx: *mut std::ffi::c_void) {
+        objc2::rc::autoreleasepool(|_| {
+            let msg = unsafe { Box::from_raw(ctx as *mut LogChunk) };
+            let tv: Retained<NSTextView> =
+                unsafe { Retained::from_raw(msg.tv_raw as *mut NSTextView).unwrap() };
+            let sv: Retained<NSScrollView> =
+                unsafe { Retained::from_raw(msg.sv_raw as *mut NSScrollView).unwrap() };
+            if !msg.alive.load(Ordering::Acquire)
+                || msg.generation != msg.latest_gen.load(Ordering::Acquire)
+            {
+                return;
+            }
+            if msg.replace_all {
+                tv.setString(&NSString::from_str(&msg.chunk));
+                let new_len = tv.string().length();
+                tv.scrollRangeToVisible(NSRange::new(new_len, 0));
+            } else {
+                append_text_smart_scroll(&tv, &sv, &msg.chunk);
+            }
+        });
+    }
+    unsafe extern "C" {
+        static _dispatch_main_q: std::ffi::c_void;
+        fn dispatch_async_f(
+            queue: *const std::ffi::c_void,
+            context: *mut std::ffi::c_void,
+            work: extern "C" fn(*mut std::ffi::c_void),
+        );
+    }
+    let boxed = Box::new(LogChunk {
+        tv_raw,
+        sv_raw,
+        generation,
+        latest_gen,
+        alive,
+        replace_all,
+        chunk,
+    });
+    unsafe {
+        dispatch_async_f(
+            &_dispatch_main_q as *const std::ffi::c_void,
+            Box::into_raw(boxed).cast(),
+            apply_log_chunk,
+        );
+    }
+}
+
+fn start_live_log_stream_only(
+    pid: i32,
+    text_view: Retained<NSTextView>,
+    scroll_view: Retained<NSScrollView>,
+    generation: u64,
+    latest_gen: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    live_stream: Arc<Mutex<Option<LogStreamHandle>>>,
+) {
+    let tv_ptr = Retained::as_ptr(&text_view) as usize;
+    let sv_ptr = Retained::as_ptr(&scroll_view) as usize;
+    let cb_gen = Arc::clone(&latest_gen);
+    let cb_alive = Arc::clone(&alive);
+    // Keep one retained ref for the closure; drop when stream stops.
+    struct SendPtrs {
+        tv: usize,
+        sv: usize,
+    }
+    let _keep_alive_tv = Retained::into_raw(text_view) as usize;
+    let _keep_alive_sv = Retained::into_raw(scroll_view) as usize;
+    impl Drop for SendPtrs {
+        fn drop(&mut self) {
+            struct ReleaseCtx {
+                tv: usize,
+                sv: usize,
+            }
+            extern "C" fn release_on_main(ctx: *mut std::ffi::c_void) {
+                objc2::rc::autoreleasepool(|_| {
+                    let r = unsafe { Box::from_raw(ctx as *mut ReleaseCtx) };
+                    let _: Option<Retained<NSTextView>> =
+                        unsafe { Retained::from_raw(r.tv as *mut NSTextView) };
+                    let _: Option<Retained<NSScrollView>> =
+                        unsafe { Retained::from_raw(r.sv as *mut NSScrollView) };
+                });
+            }
+            unsafe extern "C" {
+                static _dispatch_main_q: std::ffi::c_void;
+                fn dispatch_async_f(
+                    queue: *const std::ffi::c_void,
+                    context: *mut std::ffi::c_void,
+                    work: extern "C" fn(*mut std::ffi::c_void),
+                );
+            }
+            let b = Box::new(ReleaseCtx {
+                tv: self.tv,
+                sv: self.sv,
+            });
+            unsafe {
+                dispatch_async_f(
+                    &_dispatch_main_q as *const std::ffi::c_void,
+                    Box::into_raw(b).cast(),
+                    release_on_main,
+                );
+            }
+        }
+    }
+    let holder = SendPtrs {
+        tv: _keep_alive_tv,
+        sv: _keep_alive_sv,
+    };
+
+    let started = LogStreamHandle::start(pid, move |chunk| {
+        let _ = &holder;
+        if !cb_alive.load(Ordering::Acquire) || generation != cb_gen.load(Ordering::Acquire) {
+            return;
+        }
+        let tv_ref: &NSTextView = unsafe { &*(tv_ptr as *const NSTextView) };
+        let sv_ref: &NSScrollView = unsafe { &*(sv_ptr as *const NSScrollView) };
+        let tv_owned = Retained::into_raw(tv_ref.retain()) as usize;
+        let sv_owned = Retained::into_raw(sv_ref.retain()) as usize;
+        dispatch_log_chunk_to_main(
+            tv_owned,
+            sv_owned,
+            generation,
+            Arc::clone(&cb_gen),
+            Arc::clone(&cb_alive),
+            false,
+            chunk,
+        );
+    });
+
+    if let Ok(handle) = started {
+        if let Ok(mut guard) = live_stream.lock() {
+            if let Some(old) = guard.replace(handle) {
+                old.stop();
+            }
+        }
+    }
+}
+
+fn spawn_backfill_and_live_tail(
+    pid: i32,
+    text_view: Retained<NSTextView>,
+    scroll_view: Retained<NSScrollView>,
+    generation: u64,
+    latest_gen: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    live_stream: Arc<Mutex<Option<LogStreamHandle>>>,
+) {
+    let tv_raw = Retained::into_raw(text_view.clone()) as usize;
+    let sv_raw = Retained::into_raw(scroll_view.clone()) as usize;
+    let bf_gen = Arc::clone(&latest_gen);
+    let bf_alive = Arc::clone(&alive);
+    let bf_stream = Arc::clone(&live_stream);
+
+    // Run 5-minute backfill on background thread, then attach live `log stream` on main thread.
+    let tv_raw_stream = Retained::into_raw(text_view) as usize;
+    let sv_raw_stream = Retained::into_raw(scroll_view) as usize;
+    std::thread::spawn(move || {
+        let recent = run_recent_logs_command(pid);
+        let initial = format!(
+            "{}\n\n--- Live tail attached (/usr/bin/log stream --process {pid} --level info) ---\n",
+            recent.trim_end()
+        );
+        dispatch_log_chunk_to_main(
+            tv_raw,
+            sv_raw,
+            generation,
+            Arc::clone(&bf_gen),
+            Arc::clone(&bf_alive),
+            true,
+            initial,
+        );
+
+        struct StartStreamCtx {
+            pid: i32,
+            tv_raw: usize,
+            sv_raw: usize,
+            generation: u64,
+            latest_gen: Arc<AtomicU64>,
+            alive: Arc<AtomicBool>,
+            live_stream: Arc<Mutex<Option<LogStreamHandle>>>,
+        }
+        extern "C" fn start_stream_on_main(ctx: *mut std::ffi::c_void) {
+            objc2::rc::autoreleasepool(|_| {
+                let s = unsafe { Box::from_raw(ctx as *mut StartStreamCtx) };
+                let tv: Retained<NSTextView> =
+                    unsafe { Retained::from_raw(s.tv_raw as *mut NSTextView).unwrap() };
+                let sv: Retained<NSScrollView> =
+                    unsafe { Retained::from_raw(s.sv_raw as *mut NSScrollView).unwrap() };
+                if !s.alive.load(Ordering::Acquire)
+                    || s.generation != s.latest_gen.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                start_live_log_stream_only(
+                    s.pid,
+                    tv,
+                    sv,
+                    s.generation,
+                    s.latest_gen,
+                    s.alive,
+                    s.live_stream,
+                );
+            });
+        }
+        unsafe extern "C" {
+            static _dispatch_main_q: std::ffi::c_void;
+            fn dispatch_async_f(
+                queue: *const std::ffi::c_void,
+                context: *mut std::ffi::c_void,
+                work: extern "C" fn(*mut std::ffi::c_void),
+            );
+        }
+        let ctx = Box::new(StartStreamCtx {
+            pid,
+            tv_raw: tv_raw_stream,
+            sv_raw: sv_raw_stream,
+            generation,
+            latest_gen: bf_gen,
+            alive: bf_alive,
+            live_stream: bf_stream,
+        });
+        unsafe {
+            dispatch_async_f(
+                &_dispatch_main_q as *const std::ffi::c_void,
+                Box::into_raw(ctx).cast(),
+                start_stream_on_main,
+            );
+        }
+    });
 }
 
 fn verify_sample_target(key: ProcKey) -> Result<i32, &'static str> {
@@ -473,6 +851,8 @@ struct SampleViewerRootIvars {
     scroll: RefCell<Option<Retained<NSScrollView>>>,
     text_view: RefCell<Option<Retained<NSTextView>>>,
     refresh_btn: RefCell<Option<Retained<NSButton>>>,
+    clear_btn: RefCell<Option<Retained<NSButton>>>,
+    status_lbl: RefCell<Option<Retained<NSTextField>>>,
     copy_btn: RefCell<Option<Retained<NSButton>>>,
     save_btn: RefCell<Option<Retained<NSButton>>>,
 }
@@ -503,6 +883,8 @@ impl SampleViewerRootView {
             scroll: RefCell::new(None),
             text_view: RefCell::new(None),
             refresh_btn: RefCell::new(None),
+            clear_btn: RefCell::new(None),
+            status_lbl: RefCell::new(None),
             copy_btn: RefCell::new(None),
             save_btn: RefCell::new(None),
         });
@@ -530,18 +912,29 @@ impl SampleViewerRootView {
                 }
             }
         }
+        let has_clear = self.ivars().clear_btn.borrow().is_some();
+        let left_btn_w = if has_clear { 100.0 } else { 88.0 };
         if let Some(ref rb) = *self.ivars().refresh_btn.borrow() {
-            rb.setFrame(CGRect::new(CGPoint::new(12.0, 8.0), CGSize::new(88.0, 28.0)));
+            rb.setFrame(CGRect::new(CGPoint::new(12.0, 8.0), CGSize::new(left_btn_w, 28.0)));
+        }
+        let copy_x = (w - 196.0).max(260.0);
+        if let Some(ref cl) = *self.ivars().clear_btn.borrow() {
+            cl.setFrame(CGRect::new(CGPoint::new(118.0, 8.0), CGSize::new(60.0, 28.0)));
+        }
+        if let Some(ref st) = *self.ivars().status_lbl.borrow() {
+            let sx = 186.0;
+            let sw = (copy_x - sx - 8.0).max(40.0);
+            st.setFrame(CGRect::new(CGPoint::new(sx, 14.0), CGSize::new(sw, 16.0)));
         }
         if let Some(ref cb) = *self.ivars().copy_btn.borrow() {
             cb.setFrame(CGRect::new(
-                CGPoint::new((w - 196.0).max(112.0), 8.0),
+                CGPoint::new(copy_x, 8.0),
                 CGSize::new(84.0, 28.0),
             ));
         }
         if let Some(ref sb) = *self.ivars().save_btn.borrow() {
             sb.setFrame(CGRect::new(
-                CGPoint::new((w - 104.0).max(204.0), 8.0),
+                CGPoint::new((w - 104.0).max(copy_x + 92.0), 8.0),
                 CGSize::new(92.0, 28.0),
             ));
         }
@@ -550,7 +943,14 @@ impl SampleViewerRootView {
 
 pub struct SampleViewerWindow {
     pub panel: Retained<NSPanel>,
-    _handler: Retained<SampleViewerHandler>,
+    handler: Retained<SampleViewerHandler>,
+}
+
+impl Drop for SampleViewerWindow {
+    fn drop(&mut self) {
+        self.handler.stop_live_stream();
+        self.panel.setDelegate(None);
+    }
 }
 
 /// Opens a scrollable monospaced Sample Viewer panel keyed by `ProcKey` + request generation.
@@ -713,7 +1113,8 @@ fn open_diagnostic_viewer(
         false,
     );
     panel.setTitle(&NSString::from_str(&mode.window_title(name)));
-    panel.setContentMinSize(CGSize::new(360.0, 240.0));
+    let is_live_logs = matches!(mode, DiagnosticViewerMode::RecentLogs(_));
+    panel.setContentMinSize(CGSize::new(if is_live_logs { 460.0 } else { 360.0 }, 240.0));
     unsafe { panel.setReleasedWhenClosed(false) };
 
     let root = SampleViewerRootView::new(mtm, CGRect::new(CGPoint::ZERO, rect.size));
@@ -732,18 +1133,43 @@ fn open_diagnostic_viewer(
     );
     text_view.setEditable(false);
     text_view.setSelectable(true);
+    text_view.setUsesFindBar(true);
     text_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
     text_view.setString(&NSString::from_str(&mode.loading_message(name)));
     scroll.setDocumentView(Some(&text_view));
     root.addSubview(&scroll);
 
     let latest_gen = Arc::new(AtomicU64::new(1));
+    let alive = Arc::new(AtomicBool::new(true));
+    let live_stream: Arc<Mutex<Option<LogStreamHandle>>> = Arc::new(Mutex::new(None));
+
+    let status_lbl = if is_live_logs {
+        let l = NSTextField::labelWithString(&NSString::from_str("● Live"), mtm);
+        l.setFont(Some(&NSFont::systemFontOfSize_weight(11.0, unsafe {
+            NSFontWeightSemibold
+        })));
+        l.setTextColor(Some(&NSColor::systemGreenColor()));
+        l.setAlignment(NSTextAlignment::Left);
+        l.setUsesSingleLineMode(true);
+        l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        l.setFocusRingType(NSFocusRingType::None);
+        root.addSubview(&l);
+        Some(l)
+    } else {
+        None
+    };
+
     let handler = SampleViewerHandler::new(
         mtm,
         mode.clone(),
         name.to_string(),
         Arc::clone(&latest_gen),
+        Arc::clone(&alive),
+        Arc::clone(&live_stream),
+        scroll.clone(),
         text_view.clone(),
+        None,
+        status_lbl.clone(),
     );
     let h_obj: &objc2::runtime::AnyObject = handler.as_ref();
 
@@ -760,25 +1186,48 @@ fn open_diagnostic_viewer(
         root.addSubview(&b);
         b
     };
-    let refresh_btn = mk_btn("Refresh", sel!(refreshSample:));
+    let left_btn = if is_live_logs {
+        let b = mk_btn("Pause Tail", sel!(toggleTailPause:));
+        *handler.ivars().pause_btn.borrow_mut() = Some(b.clone());
+        b
+    } else {
+        mk_btn("Refresh", sel!(refreshSample:))
+    };
+    let clear_btn = if is_live_logs {
+        Some(mk_btn("Clear", sel!(clearLogs:)))
+    } else {
+        None
+    };
     let copy_btn = mk_btn("Copy", sel!(copySample:));
     let save_btn = mk_btn("Save…", sel!(saveSample:));
 
-    *root.ivars().scroll.borrow_mut() = Some(scroll);
+    *root.ivars().scroll.borrow_mut() = Some(scroll.clone());
     *root.ivars().text_view.borrow_mut() = Some(text_view.clone());
-    *root.ivars().refresh_btn.borrow_mut() = Some(refresh_btn);
+    *root.ivars().refresh_btn.borrow_mut() = Some(left_btn);
+    *root.ivars().clear_btn.borrow_mut() = clear_btn;
+    *root.ivars().status_lbl.borrow_mut() = status_lbl;
     *root.ivars().copy_btn.borrow_mut() = Some(copy_btn);
     *root.ivars().save_btn.borrow_mut() = Some(save_btn);
     root.apply_layout();
 
     panel.setContentView(Some(&root));
+    panel.setDelegate(Some(ProtocolObject::from_ref(&*handler)));
     panel.makeKeyAndOrderFront(None);
 
-    spawn_diagnostic_into_textview(text_view, mode, 1, latest_gen);
-    SampleViewerWindow {
-        panel,
-        _handler: handler,
+    if let DiagnosticViewerMode::RecentLogs(key) = mode {
+        spawn_backfill_and_live_tail(
+            key.pid(),
+            text_view,
+            scroll,
+            1,
+            latest_gen,
+            alive,
+            live_stream,
+        );
+    } else {
+        spawn_diagnostic_into_textview(text_view, mode, 1, latest_gen);
     }
+    SampleViewerWindow { panel, handler }
 }
 
 /// Captures an Xcode-compatible `.memgraph` snapshot using `/usr/bin/leaks --forkCorpse`

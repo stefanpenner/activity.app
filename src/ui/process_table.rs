@@ -1246,7 +1246,7 @@ impl ProcessTable {
         };
         add_to(&menu, "Inspect Process", sel!(contextInspect:));
         add_to(&menu, "Sample Process (2s)", sel!(contextSample:));
-        add_to(&menu, "Recent Unified Logs (5m)", sel!(contextRecentLogs:));
+        add_to(&menu, "Unified Logs (Live Tail)", sel!(contextRecentLogs:));
         add_to(&menu, "Code Signature & Entitlements", sel!(contextCodesign:));
         let mem_sub = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Memory"));
         add_to(&mem_sub, "Memory Footprint & VM Map", sel!(contextFootprint:));

@@ -1945,14 +1945,17 @@ fn verify_all_window_layouts(mtm: MainThreadMarker) {
         }
     }
 
-    // 4. Sample Viewer + Power Assertions Viewer Windows
+    // 4. Sample Viewer + Power Assertions Viewer + Live Logs Tail Viewer Windows
     let sample_win = crate::ui::actions::open_sample_viewer(mtm, long_row.key, "Cyberpunk 2077");
     sample_win.panel.orderOut(None);
     let power_win = crate::ui::actions::open_power_assertions_viewer(mtm);
     power_win.panel.orderOut(None);
+    let logs_win = crate::ui::actions::open_recent_logs_viewer(mtm, long_row.key, "Cyberpunk 2077");
+    logs_win.panel.orderOut(None);
     for (vname, win) in [
         ("SampleViewer", &sample_win.panel as &NSWindow),
         ("PowerAssertionsViewer", &power_win.panel as &NSWindow),
+        ("LiveLogsViewer", &logs_win.panel as &NSWindow),
     ] {
         let min_sz = win.contentMinSize();
         assert!(

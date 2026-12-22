@@ -2,6 +2,12 @@
 
 All notable changes to **Activity.app** are documented in this file.
 
+## [0.1.5] - 2026-12-21
+
+### Added
+- **Live Unified Log Tailing**: `Unified Logs (Live Tail)` now backfills the last 5 minutes via `/usr/bin/log show` and immediately attaches `/usr/bin/log stream --process <pid> --style compact --level info` with coalesced streaming updates, smart auto-scroll (tracks tail at bottom, preserves position when scrolled up), rolling 1.5 MB buffer cap, `Pause Tail` / `Resume Tail`, `Clear`, and leak-free child cleanup on window close or drop.
+- **Native Find Bar (`Cmd+F`)**: Enabled AppKit's built-in Find Bar (`usesFindBar = true`) across all diagnostic viewer windows (Sample, Footprint, Heap, Live Logs, Codesign, Ports, Power Assertions, LaunchAgents).
+
 ## [0.1.4] - 2026-12-21
 
 ### Fixes

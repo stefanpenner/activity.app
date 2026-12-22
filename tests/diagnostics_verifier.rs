@@ -7,11 +7,12 @@
 //!   `sample`, and `leaks --forkCorpse --outputGraph` against a real child process.
 
 use activity_core::sys::inspector::{
-    build_privileged_diagnostic_spec, build_privileged_osascript_args, build_xctrace_record_args,
-    is_osascript_user_canceled, run_codesign_entitlements_command, run_footprint_vmmap_command,
-    run_heap_summary_command, run_launchctl_services_command, run_listening_ports_command,
-    run_memgraph_capture_command, run_power_assertions_command, run_recent_logs_command,
-    run_sample_command, sanitize_filename_component, strip_ansi_escapes, DiagnosticKind,
+    build_log_stream_args, build_privileged_diagnostic_spec, build_privileged_osascript_args,
+    build_xctrace_record_args, is_osascript_user_canceled, run_codesign_entitlements_command,
+    run_footprint_vmmap_command, run_heap_summary_command, run_launchctl_services_command,
+    run_listening_ports_command, run_memgraph_capture_command, run_power_assertions_command,
+    run_recent_logs_command, run_sample_command, sanitize_filename_component, strip_ansi_escapes,
+    DiagnosticKind, LogStreamHandle,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -216,6 +217,63 @@ fn live_zero_root_diagnostics_work_end_to_end() {
     assert!(
         lc_out.contains("=== LAUNCHD SERVICES") && lc_out.contains("--- Running ---"),
         "expected sorted launchctl services output, got:\n{lc_out}"
+    );
+
+    // 10. Live Unified Log Stream (starts, delivers header chunk, and kills/reaps cleanly on drop)
+    assert_eq!(
+        build_log_stream_args(pid),
+        vec![
+            "stream",
+            "--process",
+            &pid.to_string(),
+            "--style",
+            "compact",
+            "--color",
+            "none",
+            "--level",
+            "info",
+        ]
+    );
+    let received = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let rx_clone = std::sync::Arc::clone(&received);
+    let stream = LogStreamHandle::start(pid, move |chunk| {
+        if let Ok(mut g) = rx_clone.lock() {
+            g.push_str(&chunk);
+        }
+    })
+    .expect("start /usr/bin/log stream");
+    let stream_pid = stream.pid();
+    assert!(stream_pid > 1, "expected live /usr/bin/log stream child pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if received
+            .lock()
+            .map(|g| g.contains("Filtering the log data"))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let got = received.lock().map(|g| g.clone()).unwrap_or_default();
+    assert!(
+        got.contains("Filtering the log data"),
+        "expected /usr/bin/log stream initial output within 3s, got: {got:?}"
+    );
+    drop(stream);
+    // Confirm child process is terminated & reaped with zero orphan left behind
+    let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut alive = true;
+    while std::time::Instant::now() < kill_deadline {
+        if unsafe { libc::kill(stream_pid, 0) } != 0 {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        !alive,
+        "orphan /usr/bin/log stream process (pid={stream_pid}) survived LogStreamHandle drop!"
     );
 
     let _ = child.kill();

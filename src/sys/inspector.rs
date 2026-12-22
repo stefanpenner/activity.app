@@ -369,13 +369,161 @@ pub fn run_power_assertions_command() -> String {
 pub fn run_recent_logs_command(pid: i32) -> String {
     let pred = format!("processID == {pid}");
     let output = Command::new("/usr/bin/log")
-        .args(["show", "--last", "5m", "--predicate", &pred, "--style", "compact"])
+        .args([
+            "show",
+            "--last",
+            "5m",
+            "--predicate",
+            &pred,
+            "--style",
+            "compact",
+            "--color",
+            "none",
+        ])
         .output();
     format_command_output(
         "/usr/bin/log show",
         output,
         "no unified log entries for this process in the last 5 minutes",
     )
+}
+
+/// Builds verified arguments for `/usr/bin/log stream` live tailing of a single PID.
+pub fn build_log_stream_args(pid: i32) -> Vec<String> {
+    vec![
+        "stream".to_string(),
+        "--process".to_string(),
+        pid.to_string(),
+        "--style".to_string(),
+        "compact".to_string(),
+        "--color".to_string(),
+        "none".to_string(),
+        "--level".to_string(),
+        "info".to_string(),
+    ]
+}
+
+/// Owned, leak-free handle to a running `/usr/bin/log stream` subprocess.
+/// Stopping or dropping guarantees `SIGTERM` -> `SIGKILL` + `wait()` with zero orphan processes.
+pub struct LogStreamHandle {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: std::sync::Arc<std::sync::atomic::AtomicI32>,
+}
+
+impl LogStreamHandle {
+    pub fn start<F>(pid: i32, on_chunk: F) -> std::io::Result<Self>
+    where
+        F: FnMut(String) + Send + 'static,
+    {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let args = build_log_stream_args(pid);
+        let mut child = Command::new("/usr/bin/log")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let cpid = child.id() as i32;
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_pid = Arc::new(AtomicI32::new(cpid));
+        let stdout = child.stdout.take();
+
+        let pending = Arc::new(Mutex::new(String::new()));
+        let reader_stop = Arc::clone(&stop);
+        let reader_pending = Arc::clone(&pending);
+        let reader_cpid = Arc::clone(&child_pid);
+
+        // Reader thread drains lines from `/usr/bin/log stream` and reaps the child cleanly on exit.
+        let _ = std::thread::Builder::new()
+            .name(format!("log-stream-rx-{pid}"))
+            .spawn(move || {
+                if let Some(out) = stdout {
+                    let mut br = BufReader::new(out);
+                    let mut line = String::new();
+                    while !reader_stop.load(Ordering::Acquire) {
+                        line.clear();
+                        match br.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if let Ok(mut buf) = reader_pending.lock() {
+                                    // Bound single-flush backlog to 256 KB so chatty apps never stall UI
+                                    if buf.len() < 262_144 {
+                                        buf.push_str(&line);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                reader_cpid.store(0, Ordering::Release);
+            });
+
+        // Coalescing flusher thread delivers batches every ~100 ms so high-volume logs stay smooth.
+        let flusher_stop = Arc::clone(&stop);
+        let flusher_pending = Arc::clone(&pending);
+        let flusher_cpid = Arc::clone(&child_pid);
+        let _ = std::thread::Builder::new()
+            .name(format!("log-stream-tx-{pid}"))
+            .spawn(move || {
+                let mut cb = on_chunk;
+                let mut last_flush = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let chunk = flusher_pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut b| {
+                            if b.is_empty() {
+                                None
+                            } else {
+                                Some(std::mem::take(&mut *b))
+                            }
+                        });
+                    if let Some(text) = chunk {
+                        cb(text);
+                        last_flush = Instant::now();
+                    }
+                    if flusher_stop.load(Ordering::Acquire)
+                        || (flusher_cpid.load(Ordering::Acquire) == 0
+                            && last_flush.elapsed() > Duration::from_millis(200))
+                    {
+                        break;
+                    }
+                }
+            });
+
+        Ok(Self { stop, child_pid })
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.child_pid.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn stop(&self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::Release);
+        let cpid = self.child_pid.load(Ordering::Acquire);
+        if cpid > 1 {
+            unsafe {
+                libc::kill(cpid, libc::SIGTERM);
+                libc::kill(cpid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for LogStreamHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Inspects code signature, hardened runtime, Team ID, and entitlements for an executable

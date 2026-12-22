@@ -1704,7 +1704,7 @@ impl AppController {
         add_section(&actions_menu, "Selected Process");
         add_to(&actions_menu, "Inspect Process", sel!(toolbarInspect:));
         add_to(&actions_menu, "Sample Process (2s)", sel!(menuSampleSelected:));
-        add_to(&actions_menu, "Recent Unified Logs (5m)", sel!(menuRecentLogsSelected:));
+        add_to(&actions_menu, "Unified Logs (Live Tail)", sel!(menuRecentLogsSelected:));
         add_to(&actions_menu, "Code Signature & Entitlements", sel!(menuCodesignSelected:));
         let mem_sub = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Memory"));
         add_to(&mem_sub, "Memory Footprint & VM Map", sel!(menuFootprintSelected:));
@@ -2127,7 +2127,7 @@ impl AppController {
         );
         mk_item(&view_menu, "Send Signal to Process…", sel!(menuSendSignal:), "", None, 0, Some(owner));
         mk_item(&view_menu, "Sample Process (2s)", sel!(menuSampleSelected:), "", None, 0, Some(owner));
-        mk_item(&view_menu, "Recent Unified Logs (5m)", sel!(menuRecentLogsSelected:), "", None, 0, Some(owner));
+        mk_item(&view_menu, "Unified Logs (Live Tail)", sel!(menuRecentLogsSelected:), "", None, 0, Some(owner));
         mk_item(&view_menu, "Code Signature & Entitlements", sel!(menuCodesignSelected:), "", None, 0, Some(owner));
         let view_mem_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
