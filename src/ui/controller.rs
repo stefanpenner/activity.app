@@ -22,6 +22,7 @@ use crate::ui::monitors::AuxiliaryMonitors;
 use crate::ui::prefs::Prefs;
 use crate::ui::process_table::ProcessTable;
 use crate::ui::table_policy::FilterMode;
+use crate::ui::updater::SparkleUpdater;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
@@ -123,6 +124,7 @@ pub struct AppControllerIvars {
     state: RefCell<ControllerState>,
     monitors: RefCell<Option<AuxiliaryMonitors>>,
     menubar: RefCell<MenuBarMeter>,
+    updater: RefCell<Option<SparkleUpdater>>,
     inspectors: RefCell<HashMap<isize, Rc<RefCell<InspectorWindow>>>>,
     sample_windows: RefCell<Vec<Rc<SampleViewerWindow>>>,
     /// Thread-safe main-queue trampolines for system notifications (`NSProcessInfo` thermal/power
@@ -1004,6 +1006,34 @@ define_class!(
             self.with_monitors(|mon| mon.set_keep_on_top(k));
         }
 
+        #[unsafe(method(menuCheckForUpdates:))]
+        fn action_check_for_updates(&self, _sender: Option<&AnyObject>) {
+            let headless = self.ivars().state.borrow().headless_fuzz;
+            if headless {
+                return;
+            }
+            let checked = self
+                .ivars()
+                .updater
+                .borrow()
+                .as_ref()
+                .is_some_and(|u| {
+                    if u.is_available() {
+                        u.check_for_updates();
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if !checked {
+                let mtm = MainThreadMarker::from(self);
+                show_about_panel(
+                    mtm,
+                    "Sparkle auto-updates are available when running from the bundled Activity.app.",
+                );
+            }
+        }
+
         #[unsafe(method(menuAbout:))]
         fn action_about(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
@@ -1019,8 +1049,9 @@ define_class!(
                 } else {
                     "Standard user"
                 };
+                let ver = env!("CARGO_PKG_VERSION");
                 format!(
-                    "Ultra-fast native Rust + AppKit Activity Monitor for macOS.\n\nMode: {priv_mode}\nLast full sample: {sample_ms}\nCore TCB: isolated, SDK ABI-verified, zero-misclick."
+                    "Activity.app v{ver}\nUltra-fast native Rust + AppKit Activity Monitor for macOS.\n\nMode: {priv_mode}\nLast full sample: {sample_ms}\nCore TCB: isolated, SDK ABI-verified, zero-misclick."
                 )
             };
             show_about_panel(mtm, &info);
@@ -1255,6 +1286,7 @@ impl AppController {
             }),
             monitors: RefCell::new(Some(AuxiliaryMonitors::new(keep_cpu_on_top))),
             menubar: RefCell::new(MenuBarMeter::new()),
+            updater: RefCell::new(None),
             inspectors: RefCell::new(HashMap::new()),
             sample_windows: RefCell::new(Vec::new()),
             thermal_gate: Mutex::new(None),
@@ -1475,6 +1507,9 @@ impl AppController {
                 st.latest_snap.clone(),
             )
         };
+        if !headless {
+            *self.ivars().updater.borrow_mut() = Some(SparkleUpdater::start_if_bundled());
+        }
         if !headless && menubar_on {
             let owner: &AnyObject = self.as_ref();
             let mut mb = self.ivars().menubar.borrow_mut();
@@ -1603,6 +1638,7 @@ impl AppController {
         // 1. Activity Monitor (App Menu)
         let app_menu = add_menu("Activity Monitor", 0);
         mk_item(&app_menu, "About Activity Monitor", sel!(menuAbout:), "", None, 0, Some(owner));
+        mk_item(&app_menu, "Check for Updates…", sel!(menuCheckForUpdates:), "", None, 0, Some(owner));
         app_menu.addItem(&NSMenuItem::separatorItem(mtm));
         mk_item(&app_menu, "Reset Columns to Default", sel!(menuResetColumns:), "", None, 0, Some(owner));
         if unsafe { libc::geteuid() != 0 } {

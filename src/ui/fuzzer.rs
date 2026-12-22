@@ -1043,6 +1043,7 @@ pub fn run_ui_fuzz_suite(random_iters: usize, seed: u64) {
         let _: () = msg_send![ctrl_obj, menuToggleHoldExitedSpikes: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![ctrl_obj, menuToggleHoldExitedSpikes: std::ptr::null::<AnyObject>()];
         let _: () = msg_send![ctrl_obj, copy: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![ctrl_obj, menuCheckForUpdates: std::ptr::null::<AnyObject>()];
     }
     // Pump both normal and adversarial NaN/Inf telemetry into the open Apple Silicon HUD!
     ctrl.fuzz_apply_snapshot(mtm, make_synthetic_snapshot(&mut rng, 40, 101, false));

@@ -4,7 +4,20 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "Building release binary..."
+VERSION="$(python3 -c '
+import tomllib
+with open("Cargo.toml", "rb") as f:
+    print(tomllib.load(f)["package"]["version"])
+')"
+BUILD_NUM="${BUILD_NUM:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+FEED_URL="${SPARKLE_FEED_URL:-https://raw.githubusercontent.com/stefanpenner/activity.app/main/appcast.xml}"
+PUBLIC_ED_KEY="${SPARKLE_PUBLIC_KEY:-}"
+if [[ -z "$PUBLIC_ED_KEY" && -f "$ROOT/sparkle.pub" ]]; then
+    PUBLIC_ED_KEY="$(tr -d '[:space:]' < "$ROOT/sparkle.pub")"
+fi
+
+echo "Building release binary (v$VERSION, build $BUILD_NUM)..."
 cargo build --release
 
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
@@ -12,12 +25,20 @@ BIN="$TARGET_DIR/release/activity-rs"
 
 APP="$ROOT/dist/Activity.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 
 cp "$BIN" "$APP/Contents/MacOS/activity-rs"
 chmod +x "$APP/Contents/MacOS/activity-rs"
 
-# Generate a crisp native vector-rendered .icns icon using CoreGraphics via Swift/Python or sips
+# Embed Sparkle 2 framework unless NO_SPARKLE=1
+SPARKLE_EMBEDDED=0
+if [[ "${NO_SPARKLE:-0}" != "1" ]]; then
+    SPARKLE_DIR="$("$ROOT/scripts/fetch-sparkle.sh")"
+    ditto "$SPARKLE_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+    SPARKLE_EMBEDDED=1
+fi
+
+# Generate a crisp native vector-rendered .icns icon using CoreGraphics
 ICONSET="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET"
 swift - "$ICONSET" <<'SWIFT'
@@ -48,7 +69,6 @@ for (px, name) in sizes {
     bg.lineWidth = max(1.0, s * 0.015)
     bg.stroke()
 
-    // Subtle grid lines
     NSColor(calibratedRed: 0.20, green: 0.82, blue: 0.42, alpha: 0.18).setStroke()
     for f in [0.33, 0.5, 0.67] {
         let p = NSBezierPath()
@@ -58,7 +78,6 @@ for (px, name) in sizes {
         p.stroke()
     }
 
-    // Crisp green activity pulse waveform
     let wave = NSBezierPath()
     let pts: [(CGFloat, CGFloat)] = [
         (0.14, 0.50), (0.30, 0.50), (0.37, 0.36), (0.45, 0.78),
@@ -84,7 +103,22 @@ SWIFT
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$(dirname "$ICONSET")"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+SPARKLE_PLIST=""
+if [[ "$SPARKLE_EMBEDDED" == "1" ]]; then
+    SPARKLE_PLIST="    <key>SUFeedURL</key>
+    <string>${FEED_URL}</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>"
+    if [[ -n "$PUBLIC_ED_KEY" ]]; then
+        SPARKLE_PLIST="${SPARKLE_PLIST}
+    <key>SUPublicEDKey</key>
+    <string>${PUBLIC_ED_KEY}</string>"
+    fi
+fi
+
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -106,23 +140,47 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUM}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Stefan Penner. MIT License.</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+${SPARKLE_PLIST}
 </dict>
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP"
-codesign --verify --verbose=2 "$APP"
+# Inside-out code signing (supports both local Developer ID Application certs and ad-hoc "-")
+SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    SIGN_FLAGS+=(--options runtime --timestamp)
+    echo "Signing with local certificate: $SIGN_IDENTITY"
+else
+    echo "Signing ad-hoc (-)"
+fi
+
+if [[ "$SPARKLE_EMBEDDED" == "1" ]]; then
+    FW="$APP/Contents/Frameworks/Sparkle.framework"
+    for xpc in "$FW/Versions/B/XPCServices/"*.xpc; do
+        [[ -d "$xpc" ]] && codesign "${SIGN_FLAGS[@]}" "$xpc"
+    done
+    [[ -f "$FW/Versions/B/Autoupdate" ]] && codesign "${SIGN_FLAGS[@]}" "$FW/Versions/B/Autoupdate"
+    [[ -d "$FW/Versions/B/Updater.app" ]] && codesign "${SIGN_FLAGS[@]}" "$FW/Versions/B/Updater.app"
+    codesign "${SIGN_FLAGS[@]}" "$FW"
+fi
+
+codesign "${SIGN_FLAGS[@]}" --identifier "dev.stefanpenner.activity-rs" "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 
 echo ""
 echo "=== Build Summary ==="

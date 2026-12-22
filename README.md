@@ -107,6 +107,28 @@ activity-rs --always-sample   # Keep sampling when hidden/occluded (for benchmar
 | `Cmd+4` | Show floating GPU History window |
 | `Cmd+5` | Show floating Liquid Glass Apple Silicon HUD (Watts, P/E/GPU MHz, 4-accel Mem BW GB/s, ProMotion Hz, Die/SSD/Batt °C, Dual Fans, Metal VRAM) |
 
+## Releases, Local Signing & Sparkle Auto-Updates
+
+**Activity.app** uses **local-only signing & releases** (no CI secrets) with **Sparkle 2** EdDSA-signed auto-updates (`Activity Monitor → Check for Updates…`):
+
+```bash
+# Build, verify (TCB <= 1k LOC + all tests + 1,000-step UI fuzzer + symbol quarantine),
+# embed Sparkle.framework, sign inside-out with local Developer ID cert (or --adhoc),
+# package Activity-v<ver>-arm64.zip, EdDSA-sign, and update appcast.xml:
+./scripts/release.sh
+
+# Same + commit appcast.xml, tag v<ver>, push, and publish to GitHub Releases via `gh`:
+./scripts/release.sh --publish
+
+# Optional: notarize & staple locally before zipping:
+NOTARY_PROFILE="<keychain-profile>" ./scripts/release.sh --publish
+
+# Force ad-hoc (-) signing without a Developer ID certificate:
+./scripts/release.sh --adhoc
+```
+
+> Sparkle's EdDSA private signing key stays strictly in your local macOS Keychain (`dev.stefanpenner.activity-rs`); only the public verification key ([`sparkle.pub`](sparkle.pub)) and signed [`appcast.xml`](appcast.xml) are committed to the repository.
+
 ## Verification
 
 ```bash

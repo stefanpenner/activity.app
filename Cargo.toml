@@ -2,6 +2,10 @@
 name = "activity-rs"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/stefanpenner/activity.app"
+homepage = "https://github.com/stefanpenner/activity.app"
+readme = "README.md"
 description = "Absurdly fast, tiny, native macOS Activity Monitor in Rust"
 
 [lib]
