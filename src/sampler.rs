@@ -20,9 +20,49 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-const QOS_CLASS_UTILITY: u32 = 0x11;
-const QOS_CLASS_BACKGROUND: u32 = 0x09;
+pub const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+pub const QOS_CLASS_UTILITY: u32 = 0x11;
+pub const QOS_CLASS_BACKGROUND: u32 = 0x09;
+
+/// Effective steady-state sampling cadence derived from user interval, app focus, and LPM.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SamplerCadence {
+    pub effective_interval_ms: u64,
+    pub qos_class: u32,
+    pub leeway_ns: u64,
+}
+
+/// Computes effective sampling interval, pthread QoS class, and GCD timer coalescing leeway.
+///
+/// - Focused & normal power: user interval, `QOS_CLASS_UTILITY` (E-cores), 10% leeway (15–500 ms).
+/// - Unfocused (`!app_active`) or Low Power Mode: interval clamped to `>= 2000 ms`,
+///   `QOS_CLASS_BACKGROUND` (deep E-core throttling), 25% leeway (capped at 500 ms).
+pub fn compute_sampler_cadence(
+    interval: UpdateInterval,
+    app_active: bool,
+    low_power_mode: bool,
+) -> SamplerCadence {
+    let throttled = !app_active || low_power_mode;
+    let base_ms = interval.millis();
+    let effective_interval_ms = if throttled { base_ms.max(2000) } else { base_ms };
+    let qos_class = if throttled {
+        QOS_CLASS_BACKGROUND
+    } else {
+        QOS_CLASS_UTILITY
+    };
+    let dur_ns = effective_interval_ms.saturating_mul(1_000_000);
+    let raw_leeway = if throttled {
+        dur_ns / 4
+    } else {
+        dur_ns / 10
+    };
+    let leeway_ns = raw_leeway.clamp(15_000_000, 500_000_000);
+    SamplerCadence {
+        effective_interval_ms,
+        qos_class,
+        leeway_ns,
+    }
+}
 
 unsafe extern "C" {
     static _dispatch_main_q: c_void;
@@ -109,13 +149,11 @@ impl CoalescedTimer {
         Self { source }
     }
 
-    fn arm(&self, dur: Duration) {
+    fn arm(&self, dur: Duration, leeway_ns: u64) {
         let ns = dur.as_nanos().min(i64::MAX as u128) as i64;
-        // 10% coalescing leeway (capped to 500ms) lets XNU group wakeups into C-state windows.
-        let leeway = ((ns as u64) / 10).clamp(15_000_000, 500_000_000);
         let when = unsafe { dispatch_time(DISPATCH_TIME_NOW, ns) };
         unsafe {
-            dispatch_source_set_timer(self.source, when, u64::MAX, leeway);
+            dispatch_source_set_timer(self.source, when, u64::MAX, leeway_ns);
         }
     }
 
@@ -197,6 +235,7 @@ struct ControlState {
     interval: UpdateInterval,
     paused: bool,
     occluded_sleep: bool,
+    app_active: bool,
     low_power_mode: bool,
     timer_fired: bool,
     mask: SampleMask,
@@ -235,6 +274,7 @@ impl SamplerHandle {
                 interval: initial_interval,
                 paused: false,
                 occluded_sleep: false,
+                app_active: true,
                 low_power_mode: false,
                 timer_fired: false,
                 mask: initial_mask,
@@ -300,7 +340,7 @@ impl SamplerHandle {
                         g = g2;
                     }
                 }
-                let (shutdown, w_pids, a_names, mask, do_net, lpm, burst_hint) = {
+                let (shutdown, w_pids, a_names, mask, do_net, interval, app_active, lpm, burst_hint) = {
                     let g = ctrl_bg.0.lock().unwrap();
                     (
                         g.shutdown,
@@ -308,6 +348,8 @@ impl SamplerHandle {
                         g.app_names.clone(),
                         g.mask,
                         g.enable_netstats,
+                        g.interval,
+                        g.app_active,
                         g.low_power_mode,
                         g.policy_hint.clone(),
                     )
@@ -319,27 +361,26 @@ impl SamplerHandle {
                     collector.enable_per_proc_network();
                 }
                 let mut s1 = collector.sample_with_mask(&w_pids, &a_names, mask);
-                if let Some(ref h) = burst_hint {
-                    s1.precomputed_flat = precompute_flat_order(s1.process_rows(), s1.my_uid, h);
+                if mask.need_processes
+                    && let Some(ref h) = burst_hint
+                {
+                    s1.precomputed_flat =
+                        precompute_flat_order(s1.process_rows(), s1.my_uid, h);
                 }
                 publish(&latest_bg, &cb_bg, &wakeup_bg, Arc::new(s1));
 
                 // Drop steady-state sampling to Apple Silicon E-cores (UTILITY / BACKGROUND)!
-                let mut cur_qos = if lpm {
-                    QOS_CLASS_BACKGROUND
-                } else {
-                    QOS_CLASS_UTILITY
-                };
+                let mut cur_qos = compute_sampler_cadence(interval, app_active, lpm).qos_class;
                 unsafe {
                     pthread_set_qos_class_self_np(cur_qos, 0);
                 }
 
-                // Coalesced GCD timer (10% leeway) keeps SoC in deep package idle between ticks.
+                // Coalesced GCD timer keeps SoC in deep package idle between ticks.
                 let timer = CoalescedTimer::new(Arc::clone(&ctrl_bg));
 
                 let mut last_seq = 0u64;
                 loop {
-                    let (paused, do_clear, do_net, do_spikes, hint, mask, w_pids, a_names, want_lpm) = {
+                    let (paused, do_clear, do_net, do_spikes, hint, mask, w_pids, a_names, want_qos) = {
                         let (lock, cvar) = &*ctrl_bg;
                         let mut g = lock.lock().unwrap();
                         if g.shutdown {
@@ -354,20 +395,21 @@ impl SamplerHandle {
                         }
                         if g.refresh_seq == last_seq {
                             g.timer_fired = false;
-                            let base_ms = g.interval.millis();
-                            let eff_ms = if g.low_power_mode && base_ms < 2000 {
-                                2000
-                            } else {
-                                base_ms
-                            };
                             let target_interval = g.interval;
+                            let target_active = g.app_active;
                             let target_lpm = g.low_power_mode;
-                            timer.arm(Duration::from_millis(eff_ms));
+                            let cadence =
+                                compute_sampler_cadence(target_interval, target_active, target_lpm);
+                            timer.arm(
+                                Duration::from_millis(cadence.effective_interval_ms),
+                                cadence.leeway_ns,
+                            );
                             while !g.shutdown
                                 && !g.timer_fired
                                 && g.refresh_seq == last_seq
                                 && !g.occluded_sleep
                                 && g.interval == target_interval
+                                && g.app_active == target_active
                                 && g.low_power_mode == target_lpm
                             {
                                 g = cvar.wait(g).unwrap();
@@ -379,7 +421,9 @@ impl SamplerHandle {
                             if g.occluded_sleep && g.refresh_seq == last_seq {
                                 continue;
                             }
-                            if (g.interval != target_interval || g.low_power_mode != target_lpm)
+                            if (g.interval != target_interval
+                                || g.app_active != target_active
+                                || g.low_power_mode != target_lpm)
                                 && !g.timer_fired
                                 && g.refresh_seq == last_seq
                             {
@@ -393,6 +437,8 @@ impl SamplerHandle {
                         let spikes = g.hold_exited_spikes;
                         let hint = g.policy_hint.clone();
                         let paused = g.paused && !seq_changed;
+                        let cadence =
+                            compute_sampler_cadence(g.interval, g.app_active, g.low_power_mode);
                         (
                             paused,
                             clear,
@@ -402,13 +448,8 @@ impl SamplerHandle {
                             g.mask,
                             g.windowed_pids.clone(),
                             g.app_names.clone(),
-                            g.low_power_mode,
+                            cadence.qos_class,
                         )
-                    };
-                    let want_qos = if want_lpm {
-                        QOS_CLASS_BACKGROUND
-                    } else {
-                        QOS_CLASS_UTILITY
                     };
                     if want_qos != cur_qos {
                         cur_qos = want_qos;
@@ -428,7 +469,9 @@ impl SamplerHandle {
                     }
                     let mut snap = collector.sample_with_mask(&w_pids, &a_names, mask);
                     // Offload flat table filter & sort onto Apple Silicon E-core thread!
-                    if let Some(ref h) = hint {
+                    if mask.need_processes
+                        && let Some(ref h) = hint
+                    {
                         snap.precomputed_flat =
                             precompute_flat_order(snap.process_rows(), snap.my_uid, h);
                     }
@@ -478,6 +521,16 @@ impl SamplerHandle {
                 g.low_power_mode = enabled;
                 cvar.notify_one();
             }
+        }
+    }
+
+    pub fn set_app_active(&self, active: bool) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock()
+            && g.app_active != active
+        {
+            g.app_active = active;
+            cvar.notify_one();
         }
     }
 
@@ -596,5 +649,105 @@ fn publish(
         if !wakeup_pending.swap(true, Ordering::AcqRel) {
             gate.enqueue_on_main_queue();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        compute_sampler_cadence, SamplerCadence, QOS_CLASS_BACKGROUND, QOS_CLASS_UTILITY,
+    };
+    use crate::model::UpdateInterval;
+
+    #[test]
+    fn focused_normal_power_uses_user_interval_utility_qos_and_10pct_leeway() {
+        assert_eq!(
+            compute_sampler_cadence(UpdateInterval::UltraFast, true, false),
+            SamplerCadence {
+                effective_interval_ms: 500,
+                qos_class: QOS_CLASS_UTILITY,
+                leeway_ns: 50_000_000,
+            }
+        );
+        assert_eq!(
+            compute_sampler_cadence(UpdateInterval::VeryOften, true, false),
+            SamplerCadence {
+                effective_interval_ms: 1000,
+                qos_class: QOS_CLASS_UTILITY,
+                leeway_ns: 100_000_000,
+            }
+        );
+        assert_eq!(
+            compute_sampler_cadence(UpdateInterval::Often, true, false),
+            SamplerCadence {
+                effective_interval_ms: 2000,
+                qos_class: QOS_CLASS_UTILITY,
+                leeway_ns: 200_000_000,
+            }
+        );
+        assert_eq!(
+            compute_sampler_cadence(UpdateInterval::Normally, true, false),
+            SamplerCadence {
+                effective_interval_ms: 5000,
+                qos_class: QOS_CLASS_UTILITY,
+                leeway_ns: 500_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn unfocused_clamps_interval_drops_to_background_qos_and_raises_leeway() {
+        for iv in [
+            UpdateInterval::UltraFast,
+            UpdateInterval::VeryOften,
+            UpdateInterval::Often,
+        ] {
+            assert_eq!(
+                compute_sampler_cadence(iv, false, false),
+                SamplerCadence {
+                    effective_interval_ms: 2000,
+                    qos_class: QOS_CLASS_BACKGROUND,
+                    leeway_ns: 500_000_000, // 25% of 2000ms = 500ms
+                }
+            );
+        }
+        // 5000ms stays 5000ms, 25% (1250ms) capped at 500ms
+        assert_eq!(
+            compute_sampler_cadence(UpdateInterval::Normally, false, false),
+            SamplerCadence {
+                effective_interval_ms: 5000,
+                qos_class: QOS_CLASS_BACKGROUND,
+                leeway_ns: 500_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn low_power_mode_throttles_even_when_focused() {
+        assert_eq!(
+            compute_sampler_cadence(UpdateInterval::UltraFast, true, true),
+            SamplerCadence {
+                effective_interval_ms: 2000,
+                qos_class: QOS_CLASS_BACKGROUND,
+                leeway_ns: 500_000_000,
+            }
+        );
+        assert_eq!(
+            compute_sampler_cadence(UpdateInterval::Normally, true, true),
+            SamplerCadence {
+                effective_interval_ms: 5000,
+                qos_class: QOS_CLASS_BACKGROUND,
+                leeway_ns: 500_000_000,
+            }
+        );
+        // Both unfocused and LPM
+        assert_eq!(
+            compute_sampler_cadence(UpdateInterval::VeryOften, false, true),
+            SamplerCadence {
+                effective_interval_ms: 2000,
+                qos_class: QOS_CLASS_BACKGROUND,
+                leeway_ns: 500_000_000,
+            }
+        );
     }
 }

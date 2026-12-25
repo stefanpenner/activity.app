@@ -124,6 +124,7 @@ fn main() {
     let tab = tab_override.unwrap_or_else(Prefs::load_tab);
     let interval = interval_override.unwrap_or_else(Prefs::load_interval);
     let initial_mask = SampleMask {
+        need_processes: true,
         need_per_proc_gpu: tab == TabKind::Cpu,
         need_sys_gpu: false,
         need_assertions: tab == TabKind::Energy,

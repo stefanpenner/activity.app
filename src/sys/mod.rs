@@ -33,6 +33,7 @@ use std::time::Instant;
 /// Demand-driven bitmask controlling which optional collectors execute on a tick.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SampleMask {
+    pub need_processes: bool,
     pub need_per_proc_gpu: bool,
     pub need_sys_gpu: bool,
     pub need_assertions: bool,
@@ -45,6 +46,7 @@ pub struct SampleMask {
 impl SampleMask {
     pub fn all() -> Self {
         Self {
+            need_processes: true,
             need_per_proc_gpu: true,
             need_sys_gpu: true,
             need_assertions: true,
@@ -57,11 +59,26 @@ impl SampleMask {
 
     pub fn cpu_minimal() -> Self {
         Self {
+            need_processes: true,
             need_per_proc_gpu: false,
             need_sys_gpu: false,
             need_assertions: false,
             need_power: false,
             need_taskall: true,
+            need_disk: false,
+            need_network: false,
+        }
+    }
+
+    /// Host-only mask for hidden menu-bar/Dock-only telemetry (zero per-process enumeration).
+    pub fn host_only() -> Self {
+        Self {
+            need_processes: false,
+            need_per_proc_gpu: false,
+            need_sys_gpu: false,
+            need_assertions: false,
+            need_power: false,
+            need_taskall: false,
             need_disk: false,
             need_network: false,
         }
@@ -246,19 +263,22 @@ impl TelemetryCollector {
         self.last_cont_ns = now_cont;
 
         let tg = Instant::now();
-        let (gpu_stats, gpu_per_proc) =
-            self.gpu.sample(now_abs, mask.need_sys_gpu, mask.need_per_proc_gpu);
+        let (gpu_stats, gpu_per_proc) = self.gpu.sample(
+            now_abs,
+            mask.need_sys_gpu,
+            mask.need_processes && mask.need_per_proc_gpu,
+        );
         let gpu_us = tg.elapsed().as_micros() as u64;
 
         let net_avail = self.netstats.is_available(now_abs);
-        let net_per_proc = if net_avail {
+        let net_per_proc = if mask.need_processes && net_avail {
             self.netstats.sample(now_abs)
         } else {
             HashMap::new()
         };
 
         let ta = Instant::now();
-        let assertions = if mask.need_assertions {
+        let assertions = if mask.need_processes && mask.need_assertions {
             self.energy.sample_assertions()
         } else {
             HashMap::new()
@@ -266,15 +286,23 @@ impl TelemetryCollector {
         let assertions_us = ta.elapsed().as_micros() as u64;
 
         let tp = Instant::now();
-        let proc_res = self.processes.sample(
-            windowed_pids,
-            app_names,
-            &gpu_per_proc,
-            &net_per_proc,
-            &assertions,
-            mask.need_taskall,
-        );
-        let proc_obs = resolve_process_observation(&mut self.last_good_procs, proc_res);
+        let proc_obs = if mask.need_processes {
+            let proc_res = self.processes.sample(
+                windowed_pids,
+                app_names,
+                &gpu_per_proc,
+                &net_per_proc,
+                &assertions,
+                mask.need_taskall,
+            );
+            resolve_process_observation(&mut self.last_good_procs, proc_res)
+        } else {
+            self.processes.invalidate_baselines();
+            match &self.last_good_procs {
+                Some(prev) => ProcessObservation::Stale(Arc::clone(prev)),
+                None => ProcessObservation::Unavailable,
+            }
+        };
         let procs_us = tp.elapsed().as_micros() as u64;
 
         let (total_threads, threads_partial, total_processes, total_energy_impact) =
@@ -444,5 +472,34 @@ impl TelemetryCollector {
             precomputed_flat: None,
             history,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SampleMask, TelemetryCollector};
+    use crate::model::ProcessObservation;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn host_only_mask_skips_process_enumeration_and_preserves_stale_state() {
+        let mut col = TelemetryCollector::new();
+        let pids = HashSet::new();
+        let names = HashMap::new();
+
+        // Before any process sample, host_only yields Unavailable (never fabricated Fresh)
+        let s0 = col.sample_with_mask(&pids, &names, SampleMask::host_only());
+        assert!(matches!(s0.processes, ProcessObservation::Unavailable));
+        assert!(s0.memory.total_memory > 0);
+        assert!(s0.history.energy_impact.is_empty());
+
+        // After a real process sample, subsequent host_only ticks preserve Stale without enumerating
+        let s1 = col.sample_with_mask(&pids, &names, SampleMask::cpu_minimal());
+        assert!(matches!(s1.processes, ProcessObservation::Fresh(_)));
+        assert!(!s1.process_rows().is_empty());
+
+        let s2 = col.sample_with_mask(&pids, &names, SampleMask::host_only());
+        assert!(matches!(s2.processes, ProcessObservation::Stale(_)));
+        assert_eq!(s2.history.energy_impact.len(), s1.history.energy_impact.len());
     }
 }

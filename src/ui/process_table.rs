@@ -1322,8 +1322,10 @@ impl ProcessTable {
         *self.delegate.ivars().outline_ref.borrow_mut() = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_sample_mask(
         &self,
+        main_visible: bool,
         has_inspector: bool,
         gpu_history_open: bool,
         apple_silicon_hud_open: bool,
@@ -1332,38 +1334,18 @@ impl ProcessTable {
         menubar_needs_soc: bool,
     ) -> SampleMask {
         let st = self.delegate.ivars().state.borrow();
-        let cols = &st.columns;
-        let tab = st.tab;
-        let filter = st.filter_mode;
-
-        let need_per_proc_gpu = has_inspector
-            || filter == FilterMode::GpuProcesses
-            || cols.contains(&ColumnId::GpuPct)
-            || cols.contains(&ColumnId::GpuTime);
-        let need_sys_gpu = gpu_history_open || apple_silicon_hud_open;
-        let need_assertions = has_inspector
-            || tab == TabKind::Energy
-            || cols.contains(&ColumnId::PreventingSleep);
-        let need_power = tab == TabKind::Energy || menubar_needs_soc || apple_silicon_hud_open;
-        let need_taskall = has_inspector
-            || tab == TabKind::Cpu
-            || tab == TabKind::Memory
-            || cols.contains(&ColumnId::Threads)
-            || cols.contains(&ColumnId::OpenFiles)
-            || cols.contains(&ColumnId::Faults)
-            || cols.contains(&ColumnId::ContextSwitches);
-        let need_disk = tab == TabKind::Disk || dock_needs_disk;
-        let need_network = tab == TabKind::Network || dock_needs_net;
-
-        SampleMask {
-            need_per_proc_gpu,
-            need_sys_gpu,
-            need_assertions,
-            need_power,
-            need_taskall,
-            need_disk,
-            need_network,
-        }
+        compute_sample_mask_pure(
+            st.tab,
+            st.filter_mode,
+            &st.columns,
+            main_visible,
+            has_inspector,
+            gpu_history_open,
+            apple_silicon_hud_open,
+            dock_needs_disk,
+            dock_needs_net,
+            menubar_needs_soc,
+        )
     }
 
     pub fn active_columns(&self) -> Vec<ColumnId> {
@@ -2576,5 +2558,214 @@ pub fn compute_incremental_flat_diff(
         moves,
         insert_idxs,
     })
+}
+
+/// Pure demand-driven `SampleMask` computation from table state and visible UI surfaces.
+///
+/// When `main_visible` is `false` (main window hidden or occluded), per-process enumeration
+/// and main-window tab collectors are gated off unless an Inspector window or the Apple Silicon
+/// HUD (which displays Top Processes) is visible. Hidden menu-bar and Dock-only modes only
+/// sample host-level counters.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sample_mask_pure(
+    tab: TabKind,
+    filter: FilterMode,
+    cols: &[ColumnId],
+    main_visible: bool,
+    has_inspector: bool,
+    gpu_history_open: bool,
+    apple_silicon_hud_open: bool,
+    dock_needs_disk: bool,
+    dock_needs_net: bool,
+    menubar_needs_soc: bool,
+) -> SampleMask {
+    let need_processes = main_visible || has_inspector || apple_silicon_hud_open;
+    let need_per_proc_gpu = has_inspector
+        || (main_visible
+            && (filter == FilterMode::GpuProcesses
+                || cols.contains(&ColumnId::GpuPct)
+                || cols.contains(&ColumnId::GpuTime)));
+    let need_sys_gpu = gpu_history_open || apple_silicon_hud_open;
+    let need_assertions = has_inspector
+        || (main_visible
+            && (tab == TabKind::Energy || cols.contains(&ColumnId::PreventingSleep)));
+    let need_power = (main_visible && tab == TabKind::Energy)
+        || menubar_needs_soc
+        || apple_silicon_hud_open;
+    let need_taskall = has_inspector
+        || (main_visible
+            && (tab == TabKind::Cpu
+                || tab == TabKind::Memory
+                || cols.contains(&ColumnId::Threads)
+                || cols.contains(&ColumnId::OpenFiles)
+                || cols.contains(&ColumnId::Faults)
+                || cols.contains(&ColumnId::ContextSwitches)));
+    let need_disk = (main_visible && tab == TabKind::Disk) || dock_needs_disk;
+    let need_network = (main_visible && tab == TabKind::Network) || dock_needs_net;
+
+    SampleMask {
+        need_processes,
+        need_per_proc_gpu,
+        need_sys_gpu,
+        need_assertions,
+        need_power,
+        need_taskall,
+        need_disk,
+        need_network,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_sample_mask_pure;
+    use crate::model::{ColumnId, TabKind};
+    use crate::ui::table_policy::FilterMode;
+
+    #[test]
+    fn hidden_menubar_only_gates_off_process_enumeration() {
+        let cols = [
+            ColumnId::ProcessName,
+            ColumnId::CpuPct,
+            ColumnId::GpuPct,
+            ColumnId::Threads,
+            ColumnId::PreventingSleep,
+        ];
+        let mask = compute_sample_mask_pure(
+            TabKind::Energy,
+            FilterMode::GpuProcesses,
+            &cols,
+            false, // main_visible
+            false, // has_inspector
+            false, // gpu_history_open
+            false, // apple_silicon_hud_open
+            false, // dock_needs_disk
+            false, // dock_needs_net
+            true,  // menubar_needs_soc
+        );
+        assert!(!mask.need_processes);
+        assert!(!mask.need_per_proc_gpu);
+        assert!(!mask.need_sys_gpu);
+        assert!(!mask.need_assertions);
+        assert!(!mask.need_taskall);
+        assert!(!mask.need_disk);
+        assert!(!mask.need_network);
+        assert!(mask.need_power);
+    }
+
+    #[test]
+    fn hidden_dock_only_samples_only_required_host_metrics() {
+        let cols = [ColumnId::ProcessName, ColumnId::CpuPct, ColumnId::Threads];
+
+        // Dock CPU Usage / CPU History: host CPU only, zero processes/disk/net/power
+        let cpu_dock = compute_sample_mask_pure(
+            TabKind::Cpu,
+            FilterMode::AllProcesses,
+            &cols,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!cpu_dock.need_processes);
+        assert!(!cpu_dock.need_taskall);
+        assert!(!cpu_dock.need_disk);
+        assert!(!cpu_dock.need_network);
+        assert!(!cpu_dock.need_power);
+
+        // Dock Disk Activity: host disk only, zero processes
+        let disk_dock = compute_sample_mask_pure(
+            TabKind::Cpu,
+            FilterMode::AllProcesses,
+            &cols,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(!disk_dock.need_processes);
+        assert!(disk_dock.need_disk);
+        assert!(!disk_dock.need_network);
+
+        // Dock Network Usage: host network only, zero processes
+        let net_dock = compute_sample_mask_pure(
+            TabKind::Cpu,
+            FilterMode::AllProcesses,
+            &cols,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(!net_dock.need_processes);
+        assert!(!net_dock.need_disk);
+        assert!(net_dock.need_network);
+    }
+
+    #[test]
+    fn main_window_or_inspector_or_hud_enables_processes() {
+        let cols = [ColumnId::ProcessName, ColumnId::CpuPct, ColumnId::GpuPct];
+
+        // Main window visible on CPU tab
+        let main_vis = compute_sample_mask_pure(
+            TabKind::Cpu,
+            FilterMode::AllProcesses,
+            &cols,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(main_vis.need_processes);
+        assert!(main_vis.need_taskall);
+        assert!(main_vis.need_per_proc_gpu);
+
+        // Main window hidden, Inspector open
+        let inspector = compute_sample_mask_pure(
+            TabKind::Disk,
+            FilterMode::AllProcesses,
+            &[],
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(inspector.need_processes);
+        assert!(inspector.need_per_proc_gpu);
+        assert!(inspector.need_assertions);
+        assert!(inspector.need_taskall);
+        assert!(!inspector.need_disk);
+
+        // Main window hidden, Apple Silicon HUD open (shows top processes + GPU + SoC power)
+        let hud = compute_sample_mask_pure(
+            TabKind::Cpu,
+            FilterMode::AllProcesses,
+            &[],
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(hud.need_processes);
+        assert!(hud.need_sys_gpu);
+        assert!(hud.need_power);
+    }
 }
 

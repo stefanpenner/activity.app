@@ -118,10 +118,25 @@ struct ControllerState {
     last_snap_time: Instant,
     in_live_scroll: bool,
     deferred_scroll_snap: Option<Arc<SystemSnapshot>>,
+    app_active: bool,
     app_hidden: bool,
     main_occluded: bool,
     always_sample: bool,
     headless_fuzz: bool,
+}
+
+/// Pure predicate controlling whether the 15–120 Hz `CADisplayLink` should run.
+/// Active ONLY when smooth graphs are enabled (outside headless fuzz), the app is
+/// focused (`app_active`), unpaused, not hidden, and the main window is not occluded.
+pub fn should_run_display_link(
+    smooth_graphs: bool,
+    headless_fuzz: bool,
+    app_active: bool,
+    paused: bool,
+    app_hidden: bool,
+    main_occluded: bool,
+) -> bool {
+    smooth_graphs && !headless_fuzz && app_active && !paused && !app_hidden && !main_occluded
 }
 
 pub struct AppControllerIvars {
@@ -182,6 +197,28 @@ define_class!(
         #[unsafe(method(applicationDidUnhide:))]
         fn did_unhide(&self, _note: &NSNotification) {
             self.ivars().state.borrow_mut().app_hidden = false;
+            self.sync_idle_and_mask();
+        }
+
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn did_become_active(&self, _note: &NSNotification) {
+            let should_refresh = {
+                let mut st = self.ivars().state.borrow_mut();
+                let was_inactive = !st.app_active;
+                st.app_active = true;
+                was_inactive && !st.paused && !st.app_hidden && !st.main_occluded
+            };
+            self.sync_idle_and_mask();
+            if should_refresh
+                && let Some(ref sampler) = self.ivars().state.borrow().sampler
+            {
+                sampler.refresh_now();
+            }
+        }
+
+        #[unsafe(method(applicationDidResignActive:))]
+        fn did_resign_active(&self, _note: &NSNotification) {
+            self.ivars().state.borrow_mut().app_active = false;
             self.sync_idle_and_mask();
         }
 
@@ -999,7 +1036,14 @@ define_class!(
         fn on_display_link_tick(&self, _sender: &AnyObject) {
             let (phase, bottom) = {
                 let st = self.ivars().state.borrow();
-                if !st.smooth_graphs || st.paused || st.app_hidden || st.main_occluded {
+                if !should_run_display_link(
+                    st.smooth_graphs,
+                    st.headless_fuzz,
+                    st.app_active,
+                    st.paused,
+                    st.app_hidden,
+                    st.main_occluded,
+                ) {
                     return;
                 }
                 let iv_s = (st.interval.millis() as f64) * 1e-3;
@@ -1580,6 +1624,7 @@ impl AppController {
                 last_snap_time: Instant::now(),
                 in_live_scroll: false,
                 deferred_scroll_snap: None,
+                app_active: true,
                 app_hidden: false,
                 main_occluded: false,
                 always_sample: startup.always_sample,
@@ -2469,24 +2514,25 @@ impl AppController {
             .unwrap_or((false, false, false));
 
         let menubar_on = self.ivars().menubar.borrow().is_enabled();
-        let (dock_mode, should_sleep, table) = {
+        let (dock_mode, should_sleep, main_visible, app_active, table) = {
             let st = self.ivars().state.borrow();
             if st.sampler.is_none() {
                 return;
             }
             let live_dock = st.dock_mode != DockIconMode::ApplicationIcon;
-            let sleep = !st.always_sample
-                && (st.app_hidden || st.main_occluded)
+            let main_vis = st.always_sample || (!st.app_hidden && !st.main_occluded);
+            let sleep = !main_vis
                 && !live_dock
                 && !menubar_on
                 && !has_inspector
                 && !has_monitor;
-            (st.dock_mode, sleep, st.table.clone())
+            (st.dock_mode, sleep, main_vis, st.app_active, st.table.clone())
         };
 
         let (mask, hint) = match table {
             Some(ref t) => (
                 Some(t.compute_sample_mask(
+                    main_visible,
                     has_inspector,
                     gpu_hist_open,
                     hud_open,
@@ -2502,6 +2548,7 @@ impl AppController {
         {
             let st = self.ivars().state.borrow();
             if let Some(ref sampler) = st.sampler {
+                sampler.set_app_active(app_active);
                 sampler.set_occluded_sleep(should_sleep);
                 sampler.set_hold_exited_spikes(st.hold_exited_spikes);
                 if let Some(h) = hint {
@@ -2516,12 +2563,19 @@ impl AppController {
     }
 
     /// Starts or pauses the ProMotion 120 Hz `CADisplayLink` so smooth graphs run at
-    /// adaptive 15–120 Hz ONLY when enabled + visible + unpaused, and sleep at 0 Hz otherwise.
+    /// adaptive 15–120 Hz ONLY when enabled + focused + visible + unpaused, and sleep at 0 Hz otherwise.
     fn sync_display_link(&self) {
         let (smooth_enabled, want_active, existing_dl, bottom_opt) = {
             let mut st = self.ivars().state.borrow_mut();
             let smooth = st.smooth_graphs && !st.headless_fuzz;
-            let active = smooth && !st.paused && !st.app_hidden && !st.main_occluded;
+            let active = should_run_display_link(
+                st.smooth_graphs,
+                st.headless_fuzz,
+                st.app_active,
+                st.paused,
+                st.app_hidden,
+                st.main_occluded,
+            );
             // If user toggled Smooth 120Hz Graphs OFF, immediately detach & invalidate the
             // display link so it releases its strong target reference to AppController.
             let taken_if_off = if !smooth { st.display_link.take() } else { None };
@@ -3202,4 +3256,33 @@ pub fn run_app(startup: StartupConfig) {
     let controller = AppController::new(mtm, startup);
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_run_display_link;
+
+    #[test]
+    fn display_link_runs_only_when_smooth_focused_visible_and_unpaused() {
+        // Active: smooth=true, headless=false, app_active=true, paused=false, hidden=false, occluded=false
+        assert!(should_run_display_link(true, false, true, false, false, false));
+
+        // Disabled when smooth_graphs is off
+        assert!(!should_run_display_link(false, false, true, false, false, false));
+
+        // Disabled in headless fuzz mode
+        assert!(!should_run_display_link(true, true, true, false, false, false));
+
+        // Disabled when app loses focus (visible behind other windows)
+        assert!(!should_run_display_link(true, false, false, false, false, false));
+
+        // Disabled when paused
+        assert!(!should_run_display_link(true, false, true, true, false, false));
+
+        // Disabled when app is hidden
+        assert!(!should_run_display_link(true, false, true, false, true, false));
+
+        // Disabled when main window is occluded/miniaturized
+        assert!(!should_run_display_link(true, false, true, false, false, true));
+    }
 }
