@@ -121,13 +121,16 @@ struct ControllerState {
     app_active: bool,
     app_hidden: bool,
     main_occluded: bool,
+    low_power_mode: bool,
+    last_monitor_visibility: (bool, bool, bool),
     always_sample: bool,
     headless_fuzz: bool,
 }
 
 /// Pure predicate controlling whether the 15–120 Hz `CADisplayLink` should run.
 /// Active ONLY when smooth graphs are enabled (outside headless fuzz), the app is
-/// focused (`app_active`), unpaused, not hidden, and the main window is not occluded.
+/// focused (`app_active`), unpaused, not hidden, the main window is not occluded,
+/// and macOS Low Power Mode is off.
 pub fn should_run_display_link(
     smooth_graphs: bool,
     headless_fuzz: bool,
@@ -135,8 +138,33 @@ pub fn should_run_display_link(
     paused: bool,
     app_hidden: bool,
     main_occluded: bool,
+    low_power_mode: bool,
 ) -> bool {
-    smooth_graphs && !headless_fuzz && app_active && !paused && !app_hidden && !main_occluded
+    smooth_graphs
+        && !headless_fuzz
+        && app_active
+        && !paused
+        && !app_hidden
+        && !main_occluded
+        && !low_power_mode
+}
+
+/// Invalidates and clears the registered main-queue notification gates in place,
+/// ensuring any already-enqueued GCD blocks referencing them become no-ops on teardown.
+fn invalidate_notification_gates(
+    thermal_gate: &Mutex<Option<Arc<MainCallbackGate>>>,
+    workspace_gate: &Mutex<Option<Arc<MainCallbackGate>>>,
+) {
+    if let Ok(mut tg) = thermal_gate.lock()
+        && let Some(gate) = tg.take()
+    {
+        gate.invalidate();
+    }
+    if let Ok(mut wg) = workspace_gate.lock()
+        && let Some(gate) = wg.take()
+    {
+        gate.invalidate();
+    }
 }
 
 pub struct AppControllerIvars {
@@ -225,32 +253,16 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _note: &NSNotification) {
             let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
-            let self_ptr = (self as *const AppController) as *mut c_void;
-        let t_gate = unsafe { MainCallbackGate::new(on_thermal_or_power_trampoline, self_ptr) };
-        if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
-            *tg = Some(t_gate);
-        }
-        let w_gate = unsafe { MainCallbackGate::new(on_workspace_apps_trampoline, self_ptr) };
-        if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
-            *wg = Some(w_gate);
-        }
-
-        let def_nc = NSNotificationCenter::defaultCenter();
+            let def_nc = NSNotificationCenter::defaultCenter();
             unsafe {
                 ws_nc.removeObserver(self);
                 def_nc.removeObserver(self);
             }
             self.ivars().menubar.borrow_mut().disable();
-            if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
-                if let Some(gate) = tg.take() {
-                    gate.invalidate();
-                }
-            }
-            if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
-                if let Some(gate) = wg.take() {
-                    gate.invalidate();
-                }
-            }
+            invalidate_notification_gates(
+                &self.ivars().thermal_gate,
+                &self.ivars().workspace_gate,
+            );
             let (win, table, dl) = {
                 let mut st = self.ivars().state.borrow_mut();
                 if let Some(gate) = st.callback_gate.take() {
@@ -1043,6 +1055,7 @@ define_class!(
                     st.paused,
                     st.app_hidden,
                     st.main_occluded,
+                    st.low_power_mode,
                 ) {
                     return;
                 }
@@ -1627,6 +1640,8 @@ impl AppController {
                 app_active: true,
                 app_hidden: false,
                 main_occluded: false,
+                low_power_mode: false,
+                last_monitor_visibility: (false, false, false),
                 always_sample: startup.always_sample,
                 headless_fuzz: false,
             }),
@@ -1896,7 +1911,8 @@ impl AppController {
         // Sync Apple Silicon Low Power Mode + Thermal State & register OS observers.
         let lpm = NSProcessInfo::processInfo().isLowPowerModeEnabled();
         let (headless, menubar_on, scroll_opt, snap_opt) = {
-            let st = self.ivars().state.borrow();
+            let mut st = self.ivars().state.borrow_mut();
+            st.low_power_mode = lpm;
             if let Some(ref s) = st.sampler {
                 s.set_low_power_mode(lpm);
             }
@@ -2515,7 +2531,8 @@ impl AppController {
 
         let menubar_on = self.ivars().menubar.borrow().is_enabled();
         let (dock_mode, should_sleep, main_visible, app_active, table) = {
-            let st = self.ivars().state.borrow();
+            let mut st = self.ivars().state.borrow_mut();
+            st.last_monitor_visibility = (has_monitor, gpu_hist_open, hud_open);
             if st.sampler.is_none() {
                 return;
             }
@@ -2575,6 +2592,7 @@ impl AppController {
                 st.paused,
                 st.app_hidden,
                 st.main_occluded,
+                st.low_power_mode,
             );
             // If user toggled Smooth 120Hz Graphs OFF, immediately detach & invalidate the
             // display link so it releases its strong target reference to AppController.
@@ -2770,9 +2788,14 @@ impl AppController {
     fn handle_system_power_or_thermal_on_main(&self) {
         autoreleasepool(|_| {
             let lpm = NSProcessInfo::processInfo().isLowPowerModeEnabled();
-            if let Some(ref s) = self.ivars().state.borrow().sampler {
-                s.set_low_power_mode(lpm);
+            {
+                let mut st = self.ivars().state.borrow_mut();
+                st.low_power_mode = lpm;
+                if let Some(ref s) = st.sampler {
+                    s.set_low_power_mode(lpm);
+                }
             }
+            self.sync_display_link();
             self.update_window_subtitle();
         });
     }
@@ -2845,7 +2868,25 @@ impl AppController {
                 bottom.update(snap);
             }
         }
-        self.with_monitors(|mon| mon.update(mtm, snap, dock_mode));
+        let monitor_vis = self
+            .with_monitors(|mon| {
+                mon.update(mtm, snap, dock_mode);
+                (
+                    mon.has_visible_monitor(),
+                    mon.is_gpu_history_visible(),
+                    mon.is_apple_silicon_hud_visible(),
+                )
+            })
+            .unwrap_or((false, false, false));
+        let monitor_visibility_changed = {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.last_monitor_visibility != monitor_vis {
+                st.last_monitor_visibility = monitor_vis;
+                true
+            } else {
+                false
+            }
+        };
         self.ivars().menubar.borrow().update(mtm, snap);
 
         // Snapshot inspector entries outside borrow before calling panel.isVisible / update.
@@ -2883,7 +2924,7 @@ impl AppController {
             .collect();
         *self.ivars().sample_windows.borrow_mut() = kept;
 
-        if inspector_count_changed {
+        if inspector_count_changed || monitor_visibility_changed {
             self.sync_idle_and_mask();
         }
     }
@@ -3137,16 +3178,10 @@ impl AppController {
             def_nc.removeObserver(self);
         }
         self.ivars().menubar.borrow_mut().disable();
-        if let Ok(mut tg) = self.ivars().thermal_gate.lock() {
-            if let Some(gate) = tg.take() {
-                gate.invalidate();
-            }
-        }
-        if let Ok(mut wg) = self.ivars().workspace_gate.lock() {
-            if let Some(gate) = wg.take() {
-                gate.invalidate();
-            }
-        }
+        invalidate_notification_gates(
+            &self.ivars().thermal_gate,
+            &self.ivars().workspace_gate,
+        );
         let (win, table, dl) = {
             let mut st = self.ivars().state.borrow_mut();
             if let Some(gate) = st.callback_gate.take() {
@@ -3260,29 +3295,60 @@ pub fn run_app(startup: StartupConfig) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_run_display_link;
+    use super::{invalidate_notification_gates, should_run_display_link};
+    use crate::sampler::MainCallbackGate;
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex};
+
+    extern "C" fn dummy_trampoline(_ctx: *mut c_void) {}
 
     #[test]
-    fn display_link_runs_only_when_smooth_focused_visible_and_unpaused() {
-        // Active: smooth=true, headless=false, app_active=true, paused=false, hidden=false, occluded=false
-        assert!(should_run_display_link(true, false, true, false, false, false));
+    fn display_link_runs_only_when_smooth_focused_visible_unpaused_and_not_lpm() {
+        // Active: smooth=true, headless=false, app_active=true, paused=false, hidden=false, occluded=false, lpm=false
+        assert!(should_run_display_link(true, false, true, false, false, false, false));
 
         // Disabled when smooth_graphs is off
-        assert!(!should_run_display_link(false, false, true, false, false, false));
+        assert!(!should_run_display_link(false, false, true, false, false, false, false));
 
         // Disabled in headless fuzz mode
-        assert!(!should_run_display_link(true, true, true, false, false, false));
+        assert!(!should_run_display_link(true, true, true, false, false, false, false));
 
         // Disabled when app loses focus (visible behind other windows)
-        assert!(!should_run_display_link(true, false, false, false, false, false));
+        assert!(!should_run_display_link(true, false, false, false, false, false, false));
 
         // Disabled when paused
-        assert!(!should_run_display_link(true, false, true, true, false, false));
+        assert!(!should_run_display_link(true, false, true, true, false, false, false));
 
         // Disabled when app is hidden
-        assert!(!should_run_display_link(true, false, true, false, true, false));
+        assert!(!should_run_display_link(true, false, true, false, true, false, false));
 
         // Disabled when main window is occluded/miniaturized
-        assert!(!should_run_display_link(true, false, true, false, false, true));
+        assert!(!should_run_display_link(true, false, true, false, false, true, false));
+
+        // Disabled when macOS Low Power Mode is enabled
+        assert!(!should_run_display_link(true, false, true, false, false, false, true));
+    }
+
+    #[test]
+    fn teardown_invalidates_existing_notification_gates_in_place() {
+        let mut sentinel = 0u8;
+        let ctx = (&mut sentinel as *mut u8).cast::<c_void>();
+        let orig_thermal = unsafe { MainCallbackGate::new(dummy_trampoline, ctx) };
+        let orig_workspace = unsafe { MainCallbackGate::new(dummy_trampoline, ctx) };
+
+        let thermal_slot = Mutex::new(Some(Arc::clone(&orig_thermal)));
+        let workspace_slot = Mutex::new(Some(Arc::clone(&orig_workspace)));
+
+        assert!(orig_thermal.is_valid());
+        assert!(orig_workspace.is_valid());
+
+        invalidate_notification_gates(&thermal_slot, &workspace_slot);
+
+        // Original gates (potentially still referenced by queued GCD blocks) MUST be invalidated,
+        // never orphaned by replacing the mutex slots before taking.
+        assert!(!orig_thermal.is_valid());
+        assert!(!orig_workspace.is_valid());
+        assert!(thermal_slot.lock().unwrap().is_none());
+        assert!(workspace_slot.lock().unwrap().is_none());
     }
 }

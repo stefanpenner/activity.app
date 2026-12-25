@@ -686,6 +686,15 @@ impl IOReportAdapter {
         self.api.is_some() && !self.subscription.is_null() && !self.sub_channels.is_null()
     }
 
+    /// Discards any prior IOReport baseline and cached stats so the next sample after
+    /// sleep, discontinuity, or masked-off power collection reacquires a fresh baseline
+    /// instead of computing a stale delta across the gap.
+    pub fn invalidate_baseline(&mut self) {
+        self.prev_sample = None;
+        self.prev_abs_ns = 0;
+        self.last_stats = None;
+    }
+
     pub fn sample(&mut self, now_abs_ns: u64) -> Option<AppleSiliconStats> {
         let api = self.api.as_ref()?;
         if self.subscription.is_null() || self.sub_channels.is_null() {
@@ -1071,4 +1080,40 @@ fn cf_to_stack_str<'a>(ptr: *const c_void, buf: &'a mut [u8]) -> &'a str {
     }
     let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     std::str::from_utf8(&buf[..nul]).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IOReportAdapter;
+    use crate::model::AppleSiliconStats;
+    use crate::tcb::ffi_guard::CfOwned;
+
+    #[test]
+    fn invalidate_baseline_clears_sample_timestamp_and_cached_stats() {
+        let mut adapter = IOReportAdapter::new();
+        adapter.prev_sample = CfOwned::cf_string("synthetic-baseline");
+        adapter.prev_abs_ns = 123_456_789_000;
+        adapter.last_stats = Some(AppleSiliconStats {
+            cpu_watts: 12.5,
+            gpu_watts: 4.0,
+            ane_watts: 0.5,
+            dram_watts: 1.5,
+            total_watts: 18.5,
+            ..Default::default()
+        });
+
+        adapter.invalidate_baseline();
+
+        assert!(adapter.prev_sample.is_none());
+        assert_eq!(adapter.prev_abs_ns, 0);
+        assert!(adapter.last_stats.is_none());
+
+        // If hardware IOReport is available on this host, the very next sample after
+        // invalidation must only capture a fresh baseline and return None (no stale delta).
+        if adapter.is_supported() {
+            assert!(adapter.sample(200_000_000_000).is_none());
+            assert!(adapter.prev_sample.is_some());
+            assert_eq!(adapter.prev_abs_ns, 200_000_000_000);
+        }
+    }
 }

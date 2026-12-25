@@ -255,6 +255,9 @@ impl TelemetryCollector {
             self.disk.invalidate_baseline();
             self.network.invalidate_baseline();
             self.gpu.invalidate_baseline();
+            if let Some(ref mut ior) = self.ioreport {
+                ior.invalidate_baseline();
+            }
             self.netstats.invalidate_baseline(now_abs);
             self.processes.invalidate_baselines();
         }
@@ -274,6 +277,9 @@ impl TelemetryCollector {
         let net_per_proc = if mask.need_processes && net_avail {
             self.netstats.sample(now_abs)
         } else {
+            if !mask.need_processes {
+                self.netstats.invalidate_baseline(now_abs);
+            }
             HashMap::new()
         };
 
@@ -362,6 +368,9 @@ impl TelemetryCollector {
                 None
             }
         } else {
+            if let Some(ref mut ior) = self.ioreport {
+                ior.invalidate_baseline();
+            }
             None
         };
         let energy_us = te.elapsed().as_micros() as u64;
@@ -501,5 +510,32 @@ mod tests {
         let s2 = col.sample_with_mask(&pids, &names, SampleMask::host_only());
         assert!(matches!(s2.processes, ProcessObservation::Stale(_)));
         assert_eq!(s2.history.energy_impact.len(), s1.history.energy_impact.len());
+    }
+
+    #[test]
+    fn masked_power_and_processes_invalidate_baselines_with_no_stale_delta_on_resume() {
+        let mut col = TelemetryCollector::new();
+        let pids = HashSet::new();
+        let names = HashMap::new();
+
+        // Prime IOReport adapter via a power-enabled tick.
+        let mut power_mask = SampleMask::host_only();
+        power_mask.need_power = true;
+        let _ = col.sample_with_mask(&pids, &names, power_mask);
+        assert!(col.ioreport.is_some());
+
+        // Mask off power & processes: both IOReport and NetStats baselines must be invalidated.
+        let masked_snap = col.sample_with_mask(&pids, &names, SampleMask::host_only());
+        assert!(masked_snap.soc.is_none());
+        assert!(!col.netstats.is_available(col.last_abs_ns));
+
+        // Immediately resuming need_power must reacquire a fresh baseline (soc == None),
+        // never returning a stale delta from before the masked-off period.
+        let resumed_power = col.sample_with_mask(&pids, &names, power_mask);
+        assert!(resumed_power.soc.is_none());
+
+        // Resuming need_processes must also start cleanly without stale netstats rates.
+        let resumed_procs = col.sample_with_mask(&pids, &names, SampleMask::cpu_minimal());
+        assert!(matches!(resumed_procs.processes, ProcessObservation::Fresh(_)));
     }
 }
